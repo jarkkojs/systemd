@@ -171,6 +171,14 @@ int fsmount_credentials_fs(int *ret_fsfd);
 int mount_credentials_fs(const char *path);
 
 int make_fsmount(int error_log_level, const char *what, const char *type, unsigned long flags, const char *options, int userns_fd);
+int make_fsmount_full(
+                int error_log_level,
+                const char *what,
+                const char *type,
+                unsigned long flags,
+                const char *options,
+                int userns_fd,
+                int nsexec_fd);
 
 int path_get_mount_info_at(int dir_fd, const char *path, char **ret_fstype, char **ret_options, char **ret_source);
 static inline int path_get_mount_info(const char *path, char **ret_fstype, char **ret_options, char **ret_source) {

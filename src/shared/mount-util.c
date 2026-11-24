@@ -2075,13 +2075,14 @@ int mount_credentials_fs(const char *path) {
         return RET_NERRNO(move_mount(mfd, "", AT_FDCWD, path, MOVE_MOUNT_F_EMPTY_PATH));
 }
 
-int make_fsmount(
+int make_fsmount_full(
                 int error_log_level,
                 const char *what,
                 const char *type,
                 unsigned long flags,
                 const char *options,
-                int userns_fd) {
+                int userns_fd,
+                int nsexec_fd) {
 
         _cleanup_close_ int fs_fd = -EBADF, mnt_fd = -EBADF;
         _cleanup_free_ char *o = NULL;
@@ -2089,7 +2090,8 @@ int make_fsmount(
         int r;
 
         assert(type);
-        assert(what);
+        assert(what || nsexec_fd >= 0);
+        assert(userns_fd < 0 || nsexec_fd < 0);
 
         r = mount_option_mangle(options, flags, &f, &o);
         if (r < 0)
@@ -2109,7 +2111,12 @@ int make_fsmount(
         if (fs_fd < 0)
                 return log_full_errno(error_log_level, errno, "Failed to open superblock for \"%s\": %m", type);
 
-        if (fsconfig(fs_fd, FSCONFIG_SET_STRING, "source", what, /* aux= */ 0) < 0)
+        /* Bind the context to the nsexec before setting any filesystem parameters. */
+        if (nsexec_fd >= 0 &&
+            fsconfig(fs_fd, FSCONFIG_SET_NSEXEC, /* key= */ NULL, /* value= */ NULL, nsexec_fd) < 0)
+                return log_full_errno(error_log_level, errno, "Failed to bind \"%s\" superblock context to nsexec: %m", type);
+
+        if (what && fsconfig(fs_fd, FSCONFIG_SET_STRING, "source", what, /* aux= */ 0) < 0)
                 return log_full_errno(error_log_level, errno, "Failed to set mount source for \"%s\" to \"%s\": %m", type, what);
 
         if (FLAGS_SET(f, MS_RDONLY))
@@ -2140,11 +2147,17 @@ int make_fsmount(
         }
 
         if (fsconfig(fs_fd, FSCONFIG_CMD_CREATE, /* key= */ NULL, /* value= */ NULL, /* aux= */ 0) < 0)
-                return log_full_errno(error_log_level, errno, "Failed to realize fs fd for \"%s\" (\"%s\"): %m", what, type);
+                return log_full_errno(error_log_level, errno, "Failed to realize fs fd for \"%s\" (\"%s\"): %m", strna(what), type);
 
-        mnt_fd = fsmount(fs_fd, FSMOUNT_CLOEXEC, /* attr_flags= */ 0);
+        /* For nsexec mounts, set attributes at creation time. fsmount() takes a single atime mode. */
+        if (nsexec_fd >= 0 && FLAGS_SET(f, MS_STRICTATIME))
+                f &= ~MS_NOATIME;
+
+        mnt_fd = fsmount(fs_fd, FSMOUNT_CLOEXEC, nsexec_fd >= 0 ? ms_flags_to_mount_attr(f) : 0);
         if (mnt_fd < 0)
-                return log_full_errno(error_log_level, errno, "Failed to create mount fd for \"%s\" (\"%s\"): %m", what, type);
+                return log_full_errno(error_log_level, errno, "Failed to create mount fd for \"%s\" (\"%s\"): %m", strna(what), type);
+        if (nsexec_fd >= 0)
+                return TAKE_FD(mnt_fd);
 
         struct mount_attr ma = {
                 .attr_clr = ms_flags_to_mount_attr_clr(f),
@@ -2159,6 +2172,10 @@ int make_fsmount(
                                       type);
 
         return TAKE_FD(mnt_fd);
+}
+
+int make_fsmount(int error_log_level, const char *what, const char *type, unsigned long flags, const char *options, int userns_fd) {
+        return make_fsmount_full(error_log_level, what, type, flags, options, userns_fd, /* nsexec_fd= */ -EBADF);
 }
 
 char* umount_and_rmdir_and_free(char *p) {
