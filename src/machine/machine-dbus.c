@@ -3,6 +3,7 @@
 #include "sd-bus.h"
 
 #include "alloc-util.h"
+#include "build.h"
 #include "bus-common-errors.h"
 #include "bus-get-properties.h"
 #include "bus-label.h"
@@ -541,11 +542,13 @@ int bus_machine_method_bind_mount(sd_bus_message *message, void *userdata, sd_bu
                         return 1; /* Will call us back */
         }
 
-        r = machine_get_uid_shift(m, &uid);
-        if (r < 0)
-                return r;
-        if (uid != 0)
-                return sd_bus_error_set(error, SD_BUS_ERROR_NOT_SUPPORTED, "Can't bind mount on container with user namespacing applied.");
+        if (!experimental_enabled()) {
+                r = machine_get_uid_shift(m, &uid);
+                if (r < 0)
+                        return r;
+                if (uid != 0)
+                        return sd_bus_error_set(error, SD_BUS_ERROR_NOT_SUPPORTED, "Can't bind mount on container with user namespacing applied.");
+        }
 
         if (read_only)
                 flags |= MOUNT_IN_NAMESPACE_READ_ONLY;

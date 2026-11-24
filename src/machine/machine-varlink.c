@@ -3,6 +3,7 @@
 #include "sd-json.h"
 #include "sd-varlink.h"
 
+#include "build.h"
 #include "bus-polkit.h"
 #include "copy.h"
 #include "errno-util.h"
@@ -880,12 +881,14 @@ int vl_method_bind_mount(sd_varlink *link, sd_json_variant *parameters, sd_varli
                         return r;
         }
 
-        r = machine_get_uid_shift(machine, &uid_shift);
-        if (r < 0)
-                return log_debug_errno(r, "Failed to get machine UID shift: %m");
-        if (uid_shift != 0) {
-                log_debug("Can't bind mount on container '%s' with user namespacing applied", machine->name);
-                return sd_varlink_error(link, VARLINK_ERROR_MACHINE_NOT_SUPPORTED, /* parameters= */ NULL);
+        if (!experimental_enabled()) {
+                r = machine_get_uid_shift(machine, &uid_shift);
+                if (r < 0)
+                        return log_debug_errno(r, "Failed to get machine UID shift: %m");
+                if (uid_shift != 0) {
+                        log_debug("Can't bind mount on container '%s' with user namespacing applied", machine->name);
+                        return sd_varlink_error(link, VARLINK_ERROR_MACHINE_NOT_SUPPORTED, /* parameters= */ NULL);
+                }
         }
 
         if (p.read_only)
@@ -902,6 +905,8 @@ int vl_method_bind_mount(sd_varlink *link, sd_json_variant *parameters, sd_varli
                         p.src,
                         dest,
                         mount_flags);
+        if (ERRNO_IS_NEG_NOT_SUPPORTED(r))
+                return sd_varlink_error(link, VARLINK_ERROR_MACHINE_NOT_SUPPORTED, /* parameters= */ NULL);
         if (r < 0)
                 return log_debug_errno(r, "Failed to mount %s on %s in the namespace of machine '%s': %m", p.src, dest, machine->name);
 
