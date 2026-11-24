@@ -9,9 +9,12 @@
 #include <sys/mount.h>
 #include <unistd.h>
 
+#include "alloc-util.h"
+#include "build.h"
 #include "capability-util.h"
 #include "dlfcn-util.h"
 #include "errno-util.h"
+#include "extract-word.h"
 #include "fd-util.h"
 #include "fileio.h"
 #include "fs-util.h"
@@ -669,6 +672,29 @@ int detach_mount_namespace_harder(uid_t target_uid, gid_t target_gid) {
         if (unshare(CLONE_NEWUSER) < 0)
                 return log_debug_errno(errno, "Failed to acquire user namespace: %m");
 
+        _cleanup_close_ int userns_fd = namespace_open_by_type(NAMESPACE_USER);
+        if (userns_fd >= 0) {
+                r = userns_set_idmap_extents(
+                                userns_fd,
+                                &(const struct userns_idmap_extent) {
+                                        .first = target_uid,
+                                        .lower_first = from_uid,
+                                        .count = 1,
+                                }, 1,
+                                &(const struct userns_idmap_extent) {
+                                        .first = target_gid,
+                                        .lower_first = from_gid,
+                                        .count = 1,
+                                }, 1,
+                                /* projid_extents= */ NULL,
+                                /* n_projid_extents= */ 0,
+                                /* setgroups_deny= */ true);
+                if (r >= 0)
+                        return detach_mount_namespace();
+                if (!ERRNO_IS_NEG_NOT_SUPPORTED(r))
+                        return log_debug_errno(r, "Failed to set user namespace ID mapping: %m");
+        }
+
         r = write_string_filef("/proc/self/uid_map", /* flags= */ 0,
                                UID_FMT " " UID_FMT " 1\n", target_uid, from_uid);
         if (r < 0)
@@ -739,6 +765,203 @@ int parse_userns_uid_range(const char *s, uid_t *ret_uid_shift, uid_t *ret_uid_r
         return 0;
 }
 
+int userns_parse_idmap(const char *map, struct userns_idmap_extent **ret_extents, size_t *ret_n_extents) {
+        _cleanup_free_ struct userns_idmap_extent *extents = NULL;
+        size_t n_extents = 0;
+        const char *p;
+        int r;
+
+        assert(map);
+        assert(ret_extents);
+        assert(ret_n_extents);
+
+        p = map;
+        for (;;) {
+                _cleanup_free_ char *line = NULL, *first_s = NULL, *lower_s = NULL, *count_s = NULL;
+                uint32_t first, lower_first, count;
+                const char *t;
+
+                r = extract_first_word(&p, &line, "\n", EXTRACT_DONT_COALESCE_SEPARATORS);
+                if (r < 0)
+                        return r;
+                if (r == 0)
+                        break;
+
+                t = strstrip(line);
+                if (isempty(t))
+                        continue;
+
+                r = extract_many_words(&t, WHITESPACE, /* flags= */ 0, &first_s, &lower_s, &count_s);
+                if (r < 0)
+                        return r;
+                if (r != 3 || !isempty(skip_leading_chars(t, WHITESPACE)))
+                        return -EINVAL;
+
+                r = safe_atou32_full(first_s, 10 | SAFE_ATO_REFUSE_PLUS_MINUS, &first);
+                if (r < 0)
+                        return r;
+
+                r = safe_atou32_full(lower_s, 10 | SAFE_ATO_REFUSE_PLUS_MINUS, &lower_first);
+                if (r < 0)
+                        return r;
+
+                r = safe_atou32_full(count_s, 10 | SAFE_ATO_REFUSE_PLUS_MINUS, &count);
+                if (r < 0)
+                        return r;
+
+                if (count == 0 || first == UINT32_MAX || lower_first == UINT32_MAX)
+                        return -EINVAL;
+                if (first > UINT32_MAX - count || lower_first > UINT32_MAX - count)
+                        return -EINVAL;
+
+                if (!GREEDY_REALLOC(extents, n_extents + 1))
+                        return -ENOMEM;
+
+                extents[n_extents++] = (struct userns_idmap_extent) {
+                        .first = first,
+                        .lower_first = lower_first,
+                        .count = count,
+                };
+        }
+
+        if (n_extents == 0)
+                return -EINVAL;
+
+        *ret_extents = TAKE_PTR(extents);
+        *ret_n_extents = n_extents;
+        return 0;
+}
+
+int userns_set_idmap_extents(
+                int userns_fd,
+                const struct userns_idmap_extent *uid_extents,
+                size_t n_uid_extents,
+                const struct userns_idmap_extent *gid_extents,
+                size_t n_gid_extents,
+                const struct userns_idmap_extent *projid_extents,
+                size_t n_projid_extents,
+                bool setgroups_deny) {
+
+        int r;
+
+        assert(userns_fd >= 0);
+        assert(uid_extents || n_uid_extents == 0);
+        assert(gid_extents || n_gid_extents == 0);
+        assert(projid_extents || n_projid_extents == 0);
+
+        if (n_uid_extents > UINT32_MAX || n_gid_extents > UINT32_MAX || n_projid_extents > UINT32_MAX)
+                return -EINVAL;
+        if (n_uid_extents == 0 && n_gid_extents == 0 && n_projid_extents == 0)
+                return -EINVAL;
+
+        if (!experimental_enabled())
+                return -ENOSYS;
+
+        struct userns_idmap idmap = {
+                .nr_uid_extents = n_uid_extents,
+                .nr_gid_extents = n_gid_extents,
+                .nr_projid_extents = n_projid_extents,
+                .flags = !setgroups_deny && n_gid_extents > 0 ? USERNS_SETGROUPS_ALLOWED : 0,
+                .uid_extents = PTR_TO_UINT64(uid_extents),
+                .gid_extents = PTR_TO_UINT64(gid_extents),
+                .projid_extents = PTR_TO_UINT64(projid_extents),
+        };
+        assert_cc(sizeof(struct userns_idmap) == USERNS_IDMAP_SIZE_VER0);
+
+        r = RET_NERRNO(ioctl(userns_fd, NS_SET_IDMAP, &idmap));
+        if (r == -EPERM && FLAGS_SET(idmap.flags, USERNS_SETGROUPS_ALLOWED)) {
+                /* If the parent user namespace already has setgroups denied, the child inherited
+                 * setgroups=deny and requesting USERNS_SETGROUPS_ALLOWED fails with EPERM. Match the
+                 * /proc/<pid>/gid_map behavior of leaving setgroups as-is in that case. */
+                _cleanup_free_ char *s = NULL;
+                if (read_one_line_file("/proc/self/setgroups", &s) >= 0 && streq(s, "deny")) {
+                        idmap.flags &= ~USERNS_SETGROUPS_ALLOWED;
+                        r = RET_NERRNO(ioctl(userns_fd, NS_SET_IDMAP, &idmap));
+                }
+        }
+
+        return r;
+}
+
+int userns_set_idmap_string(int userns_fd, const char *uid_map, const char *gid_map, bool setgroups_deny) {
+        _cleanup_free_ struct userns_idmap_extent *uid_extents = NULL, *gid_extents = NULL;
+        size_t n_uid_extents = 0, n_gid_extents = 0;
+        int r;
+
+        assert(userns_fd >= 0);
+
+        if (!uid_map && !gid_map)
+                return -EINVAL;
+
+        if (!experimental_enabled())
+                return -ENOSYS;
+
+        if (uid_map) {
+                r = userns_parse_idmap(uid_map, &uid_extents, &n_uid_extents);
+                if (r < 0)
+                        return r;
+        }
+
+        if (gid_map) {
+                r = userns_parse_idmap(gid_map, &gid_extents, &n_gid_extents);
+                if (r < 0)
+                        return r;
+        }
+
+        return userns_set_idmap_extents(
+                        userns_fd,
+                        uid_extents, n_uid_extents,
+                        gid_extents, n_gid_extents,
+                        /* projid_extents= */ NULL,
+                        /* n_projid_extents= */ 0,
+                        setgroups_deny);
+}
+
+static int format_idmap_extents(const struct userns_idmap_extent *extents, size_t n_extents, char **ret) {
+        _cleanup_free_ char *s = NULL;
+
+        assert(extents || n_extents == 0);
+        assert(ret);
+
+        if (n_extents == 0)
+                return -EINVAL;
+
+        FOREACH_ARRAY(e, extents, n_extents)
+                if (strextendf(&s, "%" PRIu32 " %" PRIu32 " %" PRIu32 "\n", e->first, e->lower_first, e->count) < 0)
+                        return -ENOMEM;
+
+        *ret = TAKE_PTR(s);
+        return 0;
+}
+
+static int write_proc_idmap(pid_t pid, const char *uid_map, const char *gid_map, bool setgroups_deny) {
+        char path[STRLEN("/proc//setgroups") + DECIMAL_STR_MAX(pid_t) + 1];
+        int r;
+
+        assert(pid > 0);
+        assert(uid_map);
+        assert(gid_map);
+
+        xsprintf(path, "/proc/" PID_FMT "/uid_map", pid);
+        r = write_string_file(path, uid_map, WRITE_STRING_FILE_DISABLE_BUFFER);
+        if (r < 0)
+                return log_debug_errno(r, "Failed to write UID map: %m");
+
+        if (setgroups_deny) {
+                xsprintf(path, "/proc/" PID_FMT "/setgroups", pid);
+                r = write_string_file(path, "deny", WRITE_STRING_FILE_DISABLE_BUFFER);
+                if (r < 0)
+                        return log_debug_errno(r, "Failed to write setgroups file: %m");
+        }
+
+        xsprintf(path, "/proc/" PID_FMT "/gid_map", pid);
+        r = write_string_file(path, gid_map, WRITE_STRING_FILE_DISABLE_BUFFER);
+        if (r < 0)
+                return log_debug_errno(r, "Failed to write GID map: %m");
+
+        return 0;
+}
+
 int userns_acquire_empty(void) {
         _cleanup_(pidref_done_sigkill_wait) PidRef pid = PIDREF_NULL;
         int r;
@@ -751,9 +974,63 @@ int userns_acquire_empty(void) {
         return pidref_namespace_open_by_type(&pid, NAMESPACE_USER);
 }
 
-int userns_acquire(const char *uid_map, const char *gid_map, bool setgroups_deny) {
-        char path[STRLEN("/proc//setgroups") + DECIMAL_STR_MAX(pid_t) + 1];
+int userns_acquire_extents(
+                const struct userns_idmap_extent *uid_extents,
+                size_t n_uid_extents,
+                const struct userns_idmap_extent *gid_extents,
+                size_t n_gid_extents,
+                bool setgroups_deny) {
+
         _cleanup_(pidref_done_sigkill_wait) PidRef pid = PIDREF_NULL;
+        _cleanup_close_ int userns_fd = -EBADF;
+        int r;
+
+        assert(uid_extents || n_uid_extents == 0);
+        assert(gid_extents || n_gid_extents == 0);
+
+        if (n_uid_extents == 0 || n_gid_extents == 0)
+                return -EINVAL;
+
+        r = pidref_safe_fork("(sd-mkuserns)", FORK_CLOSE_ALL_FDS|FORK_DEATHSIG_SIGKILL|FORK_NEW_USERNS|FORK_FREEZE, &pid);
+        if (r < 0)
+                return r;
+        assert(r > 0);
+
+        userns_fd = pidref_namespace_open_by_type(&pid, NAMESPACE_USER);
+        if (userns_fd < 0)
+                return userns_fd;
+
+        r = userns_set_idmap_extents(
+                        userns_fd,
+                        uid_extents, n_uid_extents,
+                        gid_extents, n_gid_extents,
+                        /* projid_extents= */ NULL,
+                        /* n_projid_extents= */ 0,
+                        setgroups_deny);
+        if (r >= 0)
+                return TAKE_FD(userns_fd);
+        if (!ERRNO_IS_NEG_NOT_SUPPORTED(r))
+                return log_debug_errno(r, "Failed to set user namespace ID mapping: %m");
+
+        _cleanup_free_ char *uid_map = NULL, *gid_map = NULL;
+        r = format_idmap_extents(uid_extents, n_uid_extents, &uid_map);
+        if (r < 0)
+                return r;
+
+        r = format_idmap_extents(gid_extents, n_gid_extents, &gid_map);
+        if (r < 0)
+                return r;
+
+        r = write_proc_idmap(pid.pid, uid_map, gid_map, setgroups_deny);
+        if (r < 0)
+                return r;
+
+        return TAKE_FD(userns_fd);
+}
+
+int userns_acquire(const char *uid_map, const char *gid_map, bool setgroups_deny) {
+        _cleanup_(pidref_done_sigkill_wait) PidRef pid = PIDREF_NULL;
+        _cleanup_close_ int userns_fd = -EBADF;
         int r;
 
         assert(uid_map);
@@ -768,24 +1045,21 @@ int userns_acquire(const char *uid_map, const char *gid_map, bool setgroups_deny
                 return r;
         assert(r > 0);
 
-        xsprintf(path, "/proc/" PID_FMT "/uid_map", pid.pid);
-        r = write_string_file(path, uid_map, WRITE_STRING_FILE_DISABLE_BUFFER);
+        userns_fd = pidref_namespace_open_by_type(&pid, NAMESPACE_USER);
+        if (userns_fd < 0)
+                return userns_fd;
+
+        r = userns_set_idmap_string(userns_fd, uid_map, gid_map, setgroups_deny);
+        if (r >= 0)
+                return TAKE_FD(userns_fd);
+        if (!ERRNO_IS_NEG_NOT_SUPPORTED(r))
+                return log_debug_errno(r, "Failed to set user namespace ID mapping: %m");
+
+        r = write_proc_idmap(pid.pid, uid_map, gid_map, setgroups_deny);
         if (r < 0)
-                return log_debug_errno(r, "Failed to write UID map: %m");
+                return r;
 
-        if (setgroups_deny) {
-                xsprintf(path, "/proc/" PID_FMT "/setgroups", pid.pid);
-                r = write_string_file(path, "deny", WRITE_STRING_FILE_DISABLE_BUFFER);
-                if (r < 0)
-                        return log_debug_errno(r, "Failed to write setgroups file: %m");
-        }
-
-        xsprintf(path, "/proc/" PID_FMT "/gid_map", pid.pid);
-        r = write_string_file(path, gid_map, WRITE_STRING_FILE_DISABLE_BUFFER);
-        if (r < 0)
-                return log_debug_errno(r, "Failed to write GID map: %m");
-
-        return pidref_namespace_open_by_type(&pid, NAMESPACE_USER);
+        return TAKE_FD(userns_fd);
 }
 
 int userns_acquire_self_root(void) {
@@ -794,13 +1068,18 @@ int userns_acquire_self_root(void) {
          *
          * Note: this can be acquired unprivileged! */
 
-        _cleanup_free_ char *uid_map = NULL, *gid_map = NULL;
-        if (asprintf(&uid_map, "0 " UID_FMT " 1", getuid()) < 0)
-                return -ENOMEM;
-        if (asprintf(&gid_map, "0 " GID_FMT " 1", getgid()) < 0)
-                return -ENOMEM;
-
-        return userns_acquire(uid_map, gid_map, /* setgroups_deny= */ true);
+        return userns_acquire_extents(
+                        &(const struct userns_idmap_extent) {
+                                .first = 0,
+                                .lower_first = getuid(),
+                                .count = 1,
+                        }, 1,
+                        &(const struct userns_idmap_extent) {
+                                .first = 0,
+                                .lower_first = getgid(),
+                                .count = 1,
+                        }, 1,
+                        /* setgroups_deny= */ true);
 }
 
 int userns_enter_and_pin(int userns_fd, PidRef *ret) {

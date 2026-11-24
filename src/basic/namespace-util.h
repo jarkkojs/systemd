@@ -99,7 +99,25 @@ static inline bool userns_shift_range_valid(uid_t shift, uid_t range) {
 
 int parse_userns_uid_range(const char *s, uid_t *ret_uid_shift, uid_t *ret_uid_range);
 
+int userns_parse_idmap(const char *map, struct userns_idmap_extent **ret_extents, size_t *ret_n_extents);
+int userns_set_idmap_extents(
+                int userns_fd,
+                const struct userns_idmap_extent *uid_extents,
+                size_t n_uid_extents,
+                const struct userns_idmap_extent *gid_extents,
+                size_t n_gid_extents,
+                const struct userns_idmap_extent *projid_extents,
+                size_t n_projid_extents,
+                bool setgroups_deny);
+int userns_set_idmap_string(int userns_fd, const char *uid_map, const char *gid_map, bool setgroups_deny);
+
 int userns_acquire_empty(void);
+int userns_acquire_extents(
+                const struct userns_idmap_extent *uid_extents,
+                size_t n_uid_extents,
+                const struct userns_idmap_extent *gid_extents,
+                size_t n_gid_extents,
+                bool setgroups_deny);
 int userns_acquire(const char *uid_map, const char *gid_map, bool setgroups_deny);
 int userns_acquire_self_root(void);
 int userns_enter_and_pin(int userns_fd, PidRef *ret);
