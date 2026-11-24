@@ -11,3 +11,9 @@
 #else
 static_assert(P_PIDFD == 3, "");
 #endif
+
+#ifndef P_NSEXEC
+#  define P_NSEXEC 4
+#else
+static_assert(P_NSEXEC == 4, "");
+#endif

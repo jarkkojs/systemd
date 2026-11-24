@@ -2,6 +2,7 @@
 #pragma once
 
 #include_next <linux/nsfs.h>    /* IWYU pragma: export */
+#include <stddef.h>
 
 /* Root namespace inode numbers, as per include/linux/proc_ns.h in the kernel source tree, since v3.8:
  * https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=98f842e675f96ffac96e6c50315790912b2812be */
@@ -17,3 +18,6 @@
 #ifndef FILEID_NSFS
 #define FILEID_NSFS 0xf1
 #endif
+
+int userns_set_idmap_shim(int fd, const struct userns_idmap *map, size_t size, unsigned flags);
+#define userns_set_idmap userns_set_idmap_shim
