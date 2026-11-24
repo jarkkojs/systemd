@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
 #include <linux/loop.h>
+#include <linux/nsfs.h>
 #include <net/if.h>
 #include <stdlib.h>
 #include <sys/file.h>
@@ -4641,11 +4642,35 @@ static int setup_uid_map(
                 size_t n_bind_user_uid) {
 
         char uid_map[STRLEN("/proc//uid_map") + DECIMAL_STR_MAX(uid_t) + 1];
+        _cleanup_close_ int userns_fd = -EBADF;
         _cleanup_free_ char *s = NULL;
         int r;
 
         assert(pidref_is_set(pid));
         assert(pid->pid > 1);
+
+        userns_fd = pidref_namespace_open_by_type(pid, NAMESPACE_USER);
+        if (userns_fd >= 0) {
+                r = userns_set_idmap_extents(
+                                userns_fd,
+                                &(const struct userns_idmap_extent) {
+                                        .first = 0,
+                                        .lower_first = arg_uid_shift,
+                                        .count = arg_uid_range,
+                                }, 1,
+                                &(const struct userns_idmap_extent) {
+                                        .first = 0,
+                                        .lower_first = arg_uid_shift,
+                                        .count = arg_uid_range,
+                                }, 1,
+                                /* projid_extents= */ NULL,
+                                /* n_projid_extents= */ 0,
+                                /* setgroups_deny= */ false);
+                if (r >= 0)
+                        return 0;
+                if (!ERRNO_IS_NEG_NOT_SUPPORTED(r))
+                        return log_error_errno(r, "Failed to configure user namespace ID mapping: %m");
+        }
 
         if (asprintf(&s, "0 " UID_FMT " " UID_FMT "\n", arg_uid_shift, arg_uid_range) < 0)
                 return log_oom();
