@@ -256,6 +256,7 @@ name_to_handle_at	341
 nanosleep	162
 newfstatat
 nice	34
+nsexec_open	474
 old_adjtimex
 oldfstat	28
 oldlstat	84
@@ -519,6 +520,7 @@ unshare	310
 uprobe
 uretprobe
 userfaultfd	374
+userns_set_idmap	473
 usr26
 usr32
 ustat	62

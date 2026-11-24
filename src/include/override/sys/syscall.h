@@ -194,6 +194,76 @@ static_assert(__NR_kexec_file_load == systemd_NR_kexec_file_load, "");
 #  endif
 #endif
 
+#ifndef __IGNORE_nsexec_open
+#  if defined(__aarch64__)
+#    define systemd_NR_nsexec_open 474
+#  elif defined(__alpha__)
+#    define systemd_NR_nsexec_open 584
+#  elif defined(__arc__) || defined(__tilegx__)
+#    define systemd_NR_nsexec_open 474
+#  elif defined(__arm__)
+#    define systemd_NR_nsexec_open 474
+#  elif defined(__i386__)
+#    define systemd_NR_nsexec_open 474
+#  elif defined(__ia64__)
+#    define systemd_NR_nsexec_open -1
+#  elif defined(__loongarch_lp64)
+#    define systemd_NR_nsexec_open 474
+#  elif defined(__m68k__)
+#    define systemd_NR_nsexec_open 474
+#  elif defined(_MIPS_SIM)
+#    if _MIPS_SIM == _MIPS_SIM_ABI32
+#      define systemd_NR_nsexec_open 4474
+#    elif _MIPS_SIM == _MIPS_SIM_NABI32
+#      define systemd_NR_nsexec_open 6474
+#    elif _MIPS_SIM == _MIPS_SIM_ABI64
+#      define systemd_NR_nsexec_open 5474
+#    else
+#      error "Unknown MIPS ABI"
+#    endif
+#  elif defined(__hppa__)
+#    define systemd_NR_nsexec_open 474
+#  elif defined(__powerpc__)
+#    define systemd_NR_nsexec_open 474
+#  elif defined(__riscv)
+#    if __riscv_xlen == 32
+#      define systemd_NR_nsexec_open 474
+#    elif __riscv_xlen == 64
+#      define systemd_NR_nsexec_open 474
+#    else
+#      error "Unknown RISC-V ABI"
+#    endif
+#  elif defined(__s390__)
+#    define systemd_NR_nsexec_open 474
+#  elif defined(__sh__)
+#    define systemd_NR_nsexec_open 474
+#  elif defined(__sparc__)
+#    define systemd_NR_nsexec_open 474
+#  elif defined(__x86_64__)
+#    if defined(__ILP32__)
+#      define systemd_NR_nsexec_open (474 | /* __X32_SYSCALL_BIT */ 0x40000000)
+#    else
+#      define systemd_NR_nsexec_open 474
+#    endif
+#  elif !defined(missing_arch_template)
+#    warning "nsexec_open() syscall number is unknown for your architecture"
+#  endif
+
+/* may be an (invalid) negative number due to libseccomp, see PR 13319 */
+#  if defined __NR_nsexec_open && __NR_nsexec_open >= 0
+#    if defined systemd_NR_nsexec_open
+static_assert(__NR_nsexec_open == systemd_NR_nsexec_open, "");
+#    endif
+#  else
+#    if defined __NR_nsexec_open
+#      undef __NR_nsexec_open
+#    endif
+#    if defined systemd_NR_nsexec_open && systemd_NR_nsexec_open >= 0
+#      define __NR_nsexec_open systemd_NR_nsexec_open
+#    endif
+#  endif
+#endif
+
 #ifndef __IGNORE_open_tree_attr
 #  if defined(__aarch64__)
 #    define systemd_NR_open_tree_attr 467
@@ -470,6 +540,76 @@ static_assert(__NR_setxattrat == systemd_NR_setxattrat, "");
 #    endif
 #    if defined systemd_NR_setxattrat && systemd_NR_setxattrat >= 0
 #      define __NR_setxattrat systemd_NR_setxattrat
+#    endif
+#  endif
+#endif
+
+#ifndef __IGNORE_userns_set_idmap
+#  if defined(__aarch64__)
+#    define systemd_NR_userns_set_idmap 473
+#  elif defined(__alpha__)
+#    define systemd_NR_userns_set_idmap 583
+#  elif defined(__arc__) || defined(__tilegx__)
+#    define systemd_NR_userns_set_idmap 473
+#  elif defined(__arm__)
+#    define systemd_NR_userns_set_idmap 473
+#  elif defined(__i386__)
+#    define systemd_NR_userns_set_idmap 473
+#  elif defined(__ia64__)
+#    define systemd_NR_userns_set_idmap -1
+#  elif defined(__loongarch_lp64)
+#    define systemd_NR_userns_set_idmap 473
+#  elif defined(__m68k__)
+#    define systemd_NR_userns_set_idmap 473
+#  elif defined(_MIPS_SIM)
+#    if _MIPS_SIM == _MIPS_SIM_ABI32
+#      define systemd_NR_userns_set_idmap 4473
+#    elif _MIPS_SIM == _MIPS_SIM_NABI32
+#      define systemd_NR_userns_set_idmap 6473
+#    elif _MIPS_SIM == _MIPS_SIM_ABI64
+#      define systemd_NR_userns_set_idmap 5473
+#    else
+#      error "Unknown MIPS ABI"
+#    endif
+#  elif defined(__hppa__)
+#    define systemd_NR_userns_set_idmap 473
+#  elif defined(__powerpc__)
+#    define systemd_NR_userns_set_idmap 473
+#  elif defined(__riscv)
+#    if __riscv_xlen == 32
+#      define systemd_NR_userns_set_idmap 473
+#    elif __riscv_xlen == 64
+#      define systemd_NR_userns_set_idmap 473
+#    else
+#      error "Unknown RISC-V ABI"
+#    endif
+#  elif defined(__s390__)
+#    define systemd_NR_userns_set_idmap 473
+#  elif defined(__sh__)
+#    define systemd_NR_userns_set_idmap 473
+#  elif defined(__sparc__)
+#    define systemd_NR_userns_set_idmap 473
+#  elif defined(__x86_64__)
+#    if defined(__ILP32__)
+#      define systemd_NR_userns_set_idmap (473 | /* __X32_SYSCALL_BIT */ 0x40000000)
+#    else
+#      define systemd_NR_userns_set_idmap 473
+#    endif
+#  elif !defined(missing_arch_template)
+#    warning "userns_set_idmap() syscall number is unknown for your architecture"
+#  endif
+
+/* may be an (invalid) negative number due to libseccomp, see PR 13319 */
+#  if defined __NR_userns_set_idmap && __NR_userns_set_idmap >= 0
+#    if defined systemd_NR_userns_set_idmap
+static_assert(__NR_userns_set_idmap == systemd_NR_userns_set_idmap, "");
+#    endif
+#  else
+#    if defined __NR_userns_set_idmap
+#      undef __NR_userns_set_idmap
+#    endif
+#    if defined systemd_NR_userns_set_idmap && systemd_NR_userns_set_idmap >= 0
+#      define __NR_userns_set_idmap systemd_NR_userns_set_idmap
 #    endif
 #  endif
 #endif
