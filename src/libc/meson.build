@@ -10,6 +10,7 @@ libc_wrapper_sources = files(
         'keyctl.c',
         'mempolicy.c',
         'mount.c',
+        'runfd.c',
         'pidfd.c',
         'quota.c',
         'sched.c',

@@ -11,3 +11,9 @@
 #else
 static_assert(P_PIDFD == 3, "");
 #endif
+
+#ifndef P_RUNFD
+#  define P_RUNFD 4
+#else
+static_assert(P_RUNFD == 4, "");
+#endif
