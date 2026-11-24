@@ -371,6 +371,7 @@ rt_sigtimedwait
 rt_sigtimedwait_time64
 rt_tgsigqueueinfo
 rtas
+runfd
 s390_guarded_storage
 s390_pci_mmio_read
 s390_pci_mmio_write

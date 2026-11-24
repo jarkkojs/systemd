@@ -404,6 +404,76 @@ static_assert(__NR_removexattrat == systemd_NR_removexattrat, "");
 #  endif
 #endif
 
+#ifndef __IGNORE_runfd
+#  if defined(__aarch64__)
+#    define systemd_NR_runfd 473
+#  elif defined(__alpha__)
+#    define systemd_NR_runfd 583
+#  elif defined(__arc__) || defined(__tilegx__)
+#    define systemd_NR_runfd 473
+#  elif defined(__arm__)
+#    define systemd_NR_runfd 473
+#  elif defined(__i386__)
+#    define systemd_NR_runfd 473
+#  elif defined(__ia64__)
+#    define systemd_NR_runfd -1
+#  elif defined(__loongarch_lp64)
+#    define systemd_NR_runfd 473
+#  elif defined(__m68k__)
+#    define systemd_NR_runfd 473
+#  elif defined(_MIPS_SIM)
+#    if _MIPS_SIM == _MIPS_SIM_ABI32
+#      define systemd_NR_runfd 4473
+#    elif _MIPS_SIM == _MIPS_SIM_NABI32
+#      define systemd_NR_runfd 6473
+#    elif _MIPS_SIM == _MIPS_SIM_ABI64
+#      define systemd_NR_runfd 5473
+#    else
+#      error "Unknown MIPS ABI"
+#    endif
+#  elif defined(__hppa__)
+#    define systemd_NR_runfd 473
+#  elif defined(__powerpc__)
+#    define systemd_NR_runfd 473
+#  elif defined(__riscv)
+#    if __riscv_xlen == 32
+#      define systemd_NR_runfd 473
+#    elif __riscv_xlen == 64
+#      define systemd_NR_runfd 473
+#    else
+#      error "Unknown RISC-V ABI"
+#    endif
+#  elif defined(__s390__)
+#    define systemd_NR_runfd 473
+#  elif defined(__sh__)
+#    define systemd_NR_runfd 473
+#  elif defined(__sparc__)
+#    define systemd_NR_runfd 473
+#  elif defined(__x86_64__)
+#    if defined(__ILP32__)
+#      define systemd_NR_runfd (473 | /* __X32_SYSCALL_BIT */ 0x40000000)
+#    else
+#      define systemd_NR_runfd 473
+#    endif
+#  elif !defined(missing_arch_template)
+#    warning "runfd() syscall number is unknown for your architecture"
+#  endif
+
+/* may be an (invalid) negative number due to libseccomp, see PR 13319 */
+#  if defined __NR_runfd && __NR_runfd >= 0
+#    if defined systemd_NR_runfd
+static_assert(__NR_runfd == systemd_NR_runfd, "");
+#    endif
+#  else
+#    if defined __NR_runfd
+#      undef __NR_runfd
+#    endif
+#    if defined systemd_NR_runfd && systemd_NR_runfd >= 0
+#      define __NR_runfd systemd_NR_runfd
+#    endif
+#  endif
+#endif
+
 #ifndef __IGNORE_setxattrat
 #  if defined(__aarch64__)
 #    define systemd_NR_setxattrat 463

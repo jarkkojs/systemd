@@ -11,6 +11,7 @@ SYSCALLS = [
     'open_tree_attr',
     'quotactl_fd',   # defined in glibc header since glibc-2.35
     'removexattrat',
+    'runfd',
     'setxattrat',
 ]  # fmt: skip
 

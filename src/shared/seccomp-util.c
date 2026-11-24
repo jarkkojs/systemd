@@ -801,6 +801,7 @@ const SyscallFilterSet syscall_filter_sets[_SYSCALL_FILTER_SET_MAX] = {
                 "pidfd_open\0"
                 "pidfd_send_signal\0"
                 "prctl\0"
+                "runfd\0"
                 "rt_sigqueueinfo\0"
                 "rt_tgsigqueueinfo\0"
                 "setns\0"
