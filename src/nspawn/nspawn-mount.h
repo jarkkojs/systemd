@@ -2,6 +2,7 @@
 #pragma once
 
 #include "forward.h"
+#include "mount-util.h"
 #include "volatile-util.h"
 
 typedef enum MountSettingsMask {
@@ -21,6 +22,7 @@ typedef enum MountSettingsMask {
         MOUNT_UNMANAGED          = 1 << 12,/* if set, we'll only mount this in the outer child if we are running in privileged mode */
         MOUNT_PRIVILEGED         = 1 << 13,/* if set, we'll only mount this if we have full privileges */
         MOUNT_USRQUOTA_GRACEFUL  = 1 << 14,/* if set, append "usrquota" to mount options if kernel tmpfs supports that */
+        MOUNT_GRACEFUL_SYSFS     = 1 << 15,/* if set, fall back to minimal /sys skeleton if sysfs mount is refused */
 } MountSettingsMask;
 
 typedef enum CustomMountType {
@@ -74,6 +76,7 @@ int pivot_root_parse(char **pivot_root_new, char **pivot_root_old, const char *s
 int setup_pivot_root(const char *directory, const char *pivot_root_new, const char *pivot_root_old);
 
 int tmpfs_patch_options(const char *options, uid_t uid_shift, uid_t uid_range, const char *selinux_apifs_context, char **ret);
+int parse_mount_bind_options(const char *options, unsigned long *open_tree_flags, char **mount_opts, RemountIdmapping *idmapping);
 
 int pin_fully_visible_api_fs(void);
 int wipe_fully_visible_api_fs(int mntns_fd);

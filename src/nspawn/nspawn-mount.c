@@ -530,10 +530,17 @@ int mount_sysfs(const char *dest, MountSettingsMask mount_settings) {
         if (FLAGS_SET(mount_settings, MOUNT_APPLY_APIVFS_RO))
                 extra_flags |= MS_RDONLY;
 
-        r = mount_nofollow_verbose(LOG_ERR, "sysfs", full, "sysfs",
+        bool graceful_sysfs = FLAGS_SET(mount_settings, MOUNT_GRACEFUL_SYSFS);
+        r = mount_nofollow_verbose(graceful_sysfs ? LOG_DEBUG : LOG_ERR, "sysfs", full, "sysfs",
                                    MS_NOSUID|MS_NOEXEC|MS_NODEV|extra_flags, /* options= */ NULL);
-        if (r < 0)
-                return r;
+        if (r < 0) {
+                if (!graceful_sysfs || (!ERRNO_IS_NEG_PRIVILEGE(r) && !ERRNO_IS_NEG_NOT_SUPPORTED(r)))
+                        return r;
+
+                log_debug_errno(r, "Mounting sysfs inside runfd mount namespace not permitted, keeping minimal /sys skeleton: %m");
+                (void) rmdir(full);
+                goto finish_skeleton;
+        }
 
         FOREACH_STRING(x, "block", "bus", "class", "dev", "devices", "kernel") {
                 _cleanup_free_ char *from = NULL, *to = NULL;
@@ -565,6 +572,7 @@ int mount_sysfs(const char *dest, MountSettingsMask mount_settings) {
         if (rmdir(full) < 0)
                 return log_error_errno(errno, "Failed to remove %s: %m", full);
 
+finish_skeleton:
         /* Create mountpoints. Otherwise we are not allowed since we remount /sys/ read-only. */
         FOREACH_STRING(p, "/fs/cgroup", "/fs/bpf") {
                 _cleanup_free_ char *x = path_join(top, p);
@@ -811,7 +819,7 @@ int mount_all(const char *dest,
         return 0;
 }
 
-static int parse_mount_bind_options(const char *options, unsigned long *open_tree_flags, char **mount_opts, RemountIdmapping *idmapping) {
+int parse_mount_bind_options(const char *options, unsigned long *open_tree_flags, char **mount_opts, RemountIdmapping *idmapping) {
         unsigned long flags = *ASSERT_PTR(open_tree_flags);
         char *opts = NULL;
         RemountIdmapping new_idmapping = *ASSERT_PTR(idmapping);

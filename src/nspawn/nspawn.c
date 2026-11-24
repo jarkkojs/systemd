@@ -8,6 +8,7 @@
 #include <sys/ioctl.h>
 #include <sys/keyctl.h>
 #include <sys/mount.h>
+#include <sys/runfd.h>
 #include <sys/personality.h>
 #include <sys/prctl.h> /* IWYU pragma: keep */
 #include <sys/wait.h>
@@ -82,7 +83,7 @@
 #include "namespace-util.h"
 #include "netlink-internal.h"
 #include "notify-recv.h"
-#include "nspawn.h"
+#include "runfd-util.h"
 #include "nspawn-bind-user.h"
 #include "nspawn-cgroup.h"
 #include "nspawn-expose-ports.h"
@@ -94,6 +95,7 @@
 #include "nspawn-settings.h"
 #include "nspawn-setuid.h"
 #include "nspawn-stub-pid1.h"
+#include "nspawn.h"
 #include "nsresource.h"
 #include "os-util.h"
 #include "osc-context.h"
@@ -1646,11 +1648,16 @@ static int verify_network_interfaces_initialized(void) {
         return 0;
 }
 
+static bool in_runfd_child = false;
+
 static int in_child_chown(void) {
         /* Returns true when chown()ing inodes we create inside the outer child is required. Basically, we
          * need the chowning when we implement userns ourselves. If userns is off we don#t need to chown(),
-         * obviously. And if we are in managed mode we already entered the userns, and hence don#t need to
-         * manually chown either. */
+         * obviously. And if we are in managed mode (or already spawned inside a run) we already entered
+         * the userns, and hence don't need to manually chown either. */
+        if (in_runfd_child)
+                return false;
+
         return IN_SET(arg_userns_mode, USER_NAMESPACE_PICK, USER_NAMESPACE_FIXED);
 }
 
@@ -2858,17 +2865,19 @@ static int recursive_chown(const char *directory, uid_t shift, uid_t range) {
  * That is, success is indicated by a return value of zero, and an
  * error is indicated by a non-zero value.
  */
-static int wait_for_container(PidRef *pid, ContainerStatus *container) {
+static int wait_for_container(PidRef *pid, int runfd_fd, ContainerStatus *container) {
         siginfo_t status;
         int r;
 
-        assert(pidref_is_set(pid));
+        assert(runfd_fd >= 0 || pidref_is_set(pid));
         assert(container);
 
-        r = pidref_wait_for_terminate(pid, &status);
+        r = runfd_fd >= 0 ? runfd_wait(runfd_fd, &status, WEXITED) : pidref_wait_for_terminate(pid, &status);
         if (r < 0)
                 return log_warning_errno(r, "Failed to wait for container: %m");
 
+        if (runfd_fd >= 0 && pidref_is_set(pid))
+                (void) pidref_wait_for_terminate(pid, /* ret_si= */ NULL);
         pidref_done(pid);
 
         switch (status.si_code) {
@@ -2903,6 +2912,10 @@ static int wait_for_container(PidRef *pid, ContainerStatus *container) {
                 return log_error_errno(SYNTHETIC_ERRNO(EIO),
                                        "Container %s failed due to unknown reason.", arg_machine);
         }
+}
+
+static int on_runfd_hup(sd_event_source *s, int fd, uint32_t revents, void *userdata) {
+        return sd_event_exit(sd_event_source_get_event(s), /* code= */ 0);
 }
 
 static int on_orderly_shutdown(sd_event_source *s, const struct signalfd_siginfo *si, void *userdata) {
@@ -3397,12 +3410,246 @@ static int verify_directory_os_tree(const char *root) {
         return 0;
 }
 
+typedef struct RunfdDevNode {
+        const char *name;
+        mode_t mode;
+        dev_t rdev;
+} RunfdDevNode;
+
+typedef struct RunfdChildContext {
+        const RunfdDevNode *devnodes;
+        size_t n_devnodes;
+        const bool *custom_mount_is_dir;
+        const bool *custom_mount_present;
+        bool has_unix_export;
+} RunfdChildContext;
+
+static int runfd_prepare_child_fs(
+                Barrier *barrier,
+                int fd_inner_socket,
+                const RunfdChildContext *ctx) {
+
+        _cleanup_close_ int notify_fd = -EBADF;
+        int r;
+
+        assert(barrier);
+        assert(fd_inner_socket >= 0);
+        assert(ctx);
+
+        (void) maybe_setgroups(/* size= */ 0, /* list= */ NULL);
+
+        r = reset_uid_gid();
+        if (r < 0)
+                return log_error_errno(r, "Couldn't become root inside runfd: %m");
+
+        r = mount_follow_verbose(LOG_ERR, /* what= */ NULL, "/", /* fstype= */ NULL, MS_SHARED|MS_REC, /* options= */ NULL);
+        if (r < 0)
+                return r;
+
+        if (arg_userns_mode == USER_NAMESPACE_MANAGED) {
+                r = verify_directory_os_tree("/");
+                if (r < 0)
+                        return r;
+        }
+
+        if (!arg_read_only) {
+                r = base_filesystem_create("/", /* uid= */ 0, /* gid= */ 0);
+                if (r < 0)
+                        return r;
+        }
+
+        /* Prepare /dev mount targets and standard symlinks before the supervisor hot-mounts /dev/pts,
+         * /dev/shm, /dev/mqueue, and host device nodes into our mount namespace. */
+        FOREACH_STRING(d, "/dev/pts", "/dev/mqueue")
+                if (mkdir(d, 0755) < 0 && errno != EEXIST)
+                        return log_error_errno(errno, "Failed to create %s: %m", d);
+
+        if (mkdir("/dev/shm", 01777) < 0 && errno != EEXIST)
+                return log_error_errno(errno, "Failed to create /dev/shm: %m");
+
+        if (symlink("pts/ptmx", "/dev/ptmx") < 0 && errno != EEXIST)
+                return log_error_errno(errno, "Failed to create /dev/ptmx symlink: %m");
+
+        FOREACH_ARRAY(dn, ctx->devnodes, ctx->n_devnodes) {
+                _cleanup_free_ char *to = NULL, *parent = NULL, *type_dir = NULL, *sl = NULL, *target = NULL;
+
+                to = path_join("/dev", dn->name);
+                if (!to)
+                        return log_oom();
+
+                r = path_extract_directory(to, &parent);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to extract directory from %s: %m", to);
+
+                r = mkdir_p(parent, 0755);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to create %s: %m", parent);
+
+                r = touch(to);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to create mount point %s: %m", to);
+
+                type_dir = path_join("/dev", S_ISCHR(dn->mode) ? "char" : "block");
+                if (!type_dir)
+                        return log_oom();
+
+                r = mkdir_p(type_dir, 0755);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to create %s: %m", type_dir);
+
+                if (asprintf(&sl, "%s/" DEVNUM_FORMAT_STR, type_dir, DEVNUM_FORMAT_VAL(dn->rdev)) < 0)
+                        return log_oom();
+
+                target = path_join("..", dn->name);
+                if (!target)
+                        return log_oom();
+
+                (void) symlink(target, sl);
+        }
+
+        r = make_extra_nodes("/");
+        if (r < 0)
+                return r;
+
+        (void) dev_setup("/", /* uid= */ 0, /* gid= */ 0);
+
+        /* Prepare /run/host hierarchy and mount targets. */
+        r = mkdir_p("/run/host", 0755);
+        if (r < 0)
+                return log_error_errno(r, "Failed to create /run/host: %m");
+
+        r = mount_nofollow_verbose(LOG_ERR, "/run/host", "/run/host", /* fstype= */ NULL, MS_BIND, /* options= */ NULL);
+        if (r < 0)
+                return r;
+
+        r = touch("/run/host/os-release");
+        if (r < 0)
+                return log_error_errno(r, "Failed to create /run/host/os-release: %m");
+
+        (void) make_inaccessible_nodes("/run/host", /* uid= */ 0, /* gid= */ 0);
+
+        r = setup_boot_id_file("/");
+        if (r < 0)
+                return r;
+
+        r = setup_kmsg_fifo("/");
+        if (r < 0)
+                return r;
+
+        if (ctx->has_unix_export && mkdir("/run/host/unix-export", 0755) < 0 && errno != EEXIST)
+                return log_error_errno(errno, "Failed to create /run/host/unix-export: %m");
+
+        r = setup_credentials("/");
+        if (r < 0)
+                return r;
+
+        if (arg_delegate_container_ranges > 0)
+                FOREACH_STRING(vl_name, "io.systemd.NamespaceResource", "io.systemd.MountFileSystem") {
+                        _cleanup_free_ char *vp = path_join("/run/host", vl_name);
+                        if (!vp)
+                                return log_oom();
+
+                        r = touch(vp);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to create %s: %m", vp);
+                }
+
+        (void) write_string_file("/run/host/container-manager", arg_container_service_name, WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_MODE_0444);
+        (void) write_string_filef("/run/host/container-uuid", WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_MODE_0444, SD_ID128_UUID_FORMAT_STR, SD_ID128_FORMAT_VAL(arg_uuid));
+
+        for (size_t i = 0; i < arg_n_custom_mounts; i++) {
+                const CustomMount *m = &arg_custom_mounts[i];
+                _cleanup_free_ char *where = NULL;
+
+                if (m->in_userns || path_equal(m->destination, "/") ||
+                    (ctx->custom_mount_present && !ctx->custom_mount_present[i]))
+                        continue;
+
+                r = chase(m->destination, "/", CHASE_PREFIX_ROOT|CHASE_NONEXISTENT, &where, /* ret_fd= */ NULL);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to resolve %s: %m", m->destination);
+                if (r > 0)
+                        continue;
+
+                if (m->type == CUSTOM_MOUNT_TMPFS || (ctx->custom_mount_is_dir && ctx->custom_mount_is_dir[i]))
+                        r = mkdir_p_label(where, 0755);
+                else {
+                        r = mkdir_parents_label(where, 0755);
+                        if (r >= 0)
+                                r = touch(where);
+                }
+                if (r < 0)
+                        return log_error_errno(r, "Failed to create custom mount point %s: %m", where);
+        }
+
+        notify_fd = setup_notify_child(/* directory= */ NULL);
+        if (notify_fd < 0)
+                return notify_fd;
+
+        r = send_one_fd(fd_inner_socket, notify_fd, /* flags= */ 0);
+        if (r < 0)
+                return log_error_errno(r, "Failed to send notification socket to supervisor: %m");
+        notify_fd = safe_close(notify_fd);
+
+        /* Signal supervisor to attach hotplug mounts and wait until they are installed. */
+        (void) barrier_place(barrier); /* #1 */
+        if (!barrier_place_and_sync(barrier)) /* #2 */
+                return log_error_errno(SYNTHETIC_ERRNO(ESRCH), "Parent died too early");
+
+        r = mount_nofollow_verbose(
+                        LOG_ERR,
+                        /* what= */ NULL,
+                        "/run/host/os-release",
+                        /* fstype= */ NULL,
+                        MS_BIND|MS_RDONLY|MS_NOSUID|MS_NOEXEC|MS_NODEV|MS_REMOUNT,
+                        /* options= */ NULL);
+        if (r < 0)
+                return r;
+
+        r = mount_nofollow_verbose(
+                        LOG_ERR,
+                        /* what= */ NULL,
+                        "/run/host/os-release",
+                        /* fstype= */ NULL,
+                        MS_PRIVATE,
+                        /* options= */ NULL);
+        if (r < 0)
+                return r;
+
+        if (ctx->has_unix_export) {
+                r = mount_nofollow_verbose(
+                                LOG_ERR,
+                                /* what= */ NULL,
+                                "/run/host/unix-export",
+                                /* fstype= */ NULL,
+                                MS_BIND|MS_REMOUNT|MS_NODEV|MS_NOEXEC|MS_NOSUID|MS_NOSYMFOLLOW,
+                                /* options= */ NULL);
+                if (r < 0)
+                        return r;
+        }
+
+        for (size_t i = 0; i < arg_n_custom_mounts; i++) {
+                const CustomMount *m = &arg_custom_mounts[i];
+
+                if (m->in_userns || m->type != CUSTOM_MOUNT_BIND || !m->read_only || path_equal(m->destination, "/") ||
+                    (ctx->custom_mount_present && !ctx->custom_mount_present[i]))
+                        continue;
+
+                r = bind_remount_recursive(m->destination, MS_RDONLY, MS_RDONLY, /* deny_list= */ NULL);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to make bind mount %s read-only: %m", m->destination);
+        }
+
+        return setup_keyring();
+}
+
 static int inner_child(
                 Barrier *barrier,
                 int fd_inner_socket,
                 FDSet *fds,
                 char **fdnames,
-                char **os_release_pairs) {
+                char **os_release_pairs,
+                const RunfdChildContext *runfd_ctx) {
 
         _cleanup_free_ char *home = NULL;
         size_t n_env = 1;
@@ -3427,15 +3674,16 @@ static int inner_child(
         _cleanup_strv_free_ char **env_use = NULL;
         int r, which_failed;
 
-        /* This is the "inner" child process, i.e. the one forked off by the "outer" child process, which is the one
-         * the container manager itself forked off. At the time of clone() it gained its own CLONE_NEWNS, CLONE_NEWPID,
+        /* The inner child is either spawned directly into a run via CLONE_INTO_RUN or forked off
+         * by the "outer" child process, which is the one the container manager itself forked off.
+         * In the latter case, at the time of clone() it gained its own CLONE_NEWNS, CLONE_NEWPID,
          * CLONE_NEWUTS, CLONE_NEWIPC, CLONE_NEWUSER namespaces. Note that it has its own CLONE_NEWNS namespace,
          * separate from the CLONE_NEWNS created for the "outer" child, and also separate from the host's CLONE_NEWNS
          * namespace. The reason for having two levels of CLONE_NEWNS namespaces is that the "inner" one is owned by
          * the CLONE_NEWUSER namespace of the container, while the "outer" one is owned by the host's CLONE_NEWUSER
          * namespace.
          *
-         * Note at this point we have no CLONE_NEWNET namespace yet. We'll acquire that one later through
+         * The legacy child has no CLONE_NEWNET namespace yet. We'll acquire that one later through
          * unshare(). See below. */
 
         assert(barrier);
@@ -3443,7 +3691,11 @@ static int inner_child(
 
         log_debug("Inner child is initializing.");
 
-        if (arg_userns_mode != USER_NAMESPACE_NO) {
+        if (runfd_ctx) {
+                r = runfd_prepare_child_fs(barrier, fd_inner_socket, runfd_ctx);
+                if (r < 0)
+                        return r;
+        } else if (arg_userns_mode != USER_NAMESPACE_NO) {
                 /* Tell the parent, that it now can write the UID map. */
                 (void) barrier_place(barrier); /* #1 */
 
@@ -3471,7 +3723,7 @@ static int inner_child(
         if (r < 0)
                 return r;
 
-        if (!arg_network_namespace_path && arg_private_network) {
+        if (!runfd_ctx && !arg_network_namespace_path && arg_private_network) {
                 _cleanup_close_ int netns_fd = -EBADF;
 
                 if (arg_userns_mode != USER_NAMESPACE_MANAGED)
@@ -3490,8 +3742,9 @@ static int inner_child(
                 (void) barrier_place(barrier); /* #3 */
         }
 
-        if (arg_userns_mode != USER_NAMESPACE_MANAGED) {
-                r = mount_sysfs(/* dest= */ NULL, arg_mount_settings | MOUNT_IN_USERNS);
+        if (runfd_ctx || arg_userns_mode != USER_NAMESPACE_MANAGED) {
+                r = mount_sysfs(/* dest= */ NULL, arg_mount_settings | MOUNT_IN_USERNS |
+                                (runfd_ctx ? MOUNT_GRACEFUL_SYSFS : 0));
                 if (r < 0)
                         return r;
         }
@@ -4535,7 +4788,7 @@ static int outer_child(
                                 return log_error_errno(r, "Failed to move root directory: %m");
                 }
 
-                r = inner_child(barrier, fd_inner_socket, fds, fdnames, os_release_pairs);
+                r = inner_child(barrier, fd_inner_socket, fds, fdnames, os_release_pairs, /* runfd_ctx= */ NULL);
                 if (r < 0)
                         _exit(EXIT_FAILURE);
 
@@ -5427,6 +5680,736 @@ static int load_oci_bundle(void) {
         return merge_settings(settings, arg_oci_bundle);
 }
 
+static bool can_use_runfd(void) {
+        if (!experimental_enabled())
+                return false;
+
+        if (!IN_SET(arg_userns_mode, USER_NAMESPACE_FIXED, USER_NAMESPACE_PICK, USER_NAMESPACE_MANAGED))
+                return false;
+
+        if (!arg_directory || arg_image || arg_mstack)
+                return false;
+
+        if (arg_pivot_root_new || arg_volatile_mode != VOLATILE_NO)
+                return false;
+
+        if (!strv_isempty(arg_bind_user))
+                return false;
+
+        if (!FLAGS_SET(arg_clone_ns_flags, CLONE_NEWPID))
+                return false;
+
+        if (arg_userns_mode == USER_NAMESPACE_MANAGED &&
+            (!arg_private_network || arg_network_namespace_path || !arg_use_cgns ||
+             !FLAGS_SET(arg_clone_ns_flags, CLONE_NEWIPC|CLONE_NEWUTS)))
+                return false;
+
+        if (has_custom_root_mount(arg_custom_mounts, arg_n_custom_mounts))
+                return false;
+
+        FOREACH_ARRAY(m, arg_custom_mounts, arg_n_custom_mounts) {
+                if (m->in_userns)
+                        continue;
+
+                if (!IN_SET(m->type, CUSTOM_MOUNT_BIND, CUSTOM_MOUNT_TMPFS))
+                        return false;
+
+                if (m->type == CUSTOM_MOUNT_BIND && m->options && arg_userns_mode == USER_NAMESPACE_MANAGED)
+                        return false;
+        }
+
+        return true;
+}
+
+static int runfd_collect_devnodes(RunfdDevNode devnodes[static 8], size_t *ret_n) {
+        static const struct {
+                const char *name;
+                bool check;
+        } table[] = {
+                { "null",    false },
+                { "zero",    false },
+                { "full",    false },
+                { "random",  false },
+                { "urandom", false },
+                { "tty",     false },
+                { "fuse",    true  },
+                { "net/tun", true  },
+        };
+        size_t n = 0;
+        int r;
+
+        assert(ret_n);
+
+        FOREACH_ELEMENT(entry, table) {
+                _cleanup_free_ char *from = path_join("/dev", entry->name);
+                if (!from)
+                        return log_oom();
+
+                if (entry->check) {
+                        _cleanup_close_ int fd = xopenat(AT_FDCWD, from, O_RDWR);
+                        if (fd < 0)
+                                continue;
+                }
+
+                struct stat st;
+                if (stat(from, &st) < 0) {
+                        if (errno == ENOENT)
+                                continue;
+                        return log_error_errno(errno, "Failed to stat %s: %m", from);
+                }
+
+                r = stat_verify_device_node(&st);
+                if (r < 0)
+                        return log_error_errno(r, "'%s' is not a device node.", from);
+
+                devnodes[n++] = (RunfdDevNode) {
+                        .name = entry->name,
+                        .mode = st.st_mode,
+                        .rdev = st.st_rdev,
+                };
+        }
+
+        *ret_n = n;
+        return 0;
+}
+
+/* tmpfs instances bound via FSCONFIG_SET_RUN are owned by the runfd's user namespace, where the
+ * kernel rejects quota options, hence no "usrquota" here. */
+static int runfd_mount_tmpfs_in_mntns(
+                int runfd_fd,
+                int mntns_fd,
+                const char *where,
+                unsigned long flags,
+                const char *base_options) {
+
+        _cleanup_free_ char *options = NULL;
+        const char *o = base_options;
+        int r;
+
+        r = tmpfs_patch_options(base_options, arg_uid_shift, arg_uid_range, arg_selinux_apifs_context, &options);
+        if (r == -ENOMEM)
+                return log_oom();
+        if (r < 0)
+                return log_error_errno(r, "Failed to patch options of tmpfs %s: %m", where);
+        if (r > 0)
+                o = options;
+        return runfd_mount_in_mntns(
+                        LOG_ERR,
+                        runfd_fd,
+                        mntns_fd,
+                        "tmpfs",
+                        where,
+                        "tmpfs",
+                        flags,
+                        o,
+                        /* follow_symlinks= */ false);
+}
+
+static int runfd_attach_privileged_rootfs(int mntns_fd) {
+        bool idmap = false;
+        int r;
+
+        assert(mntns_fd >= 0);
+        assert(arg_directory);
+
+        if (IN_SET(arg_userns_ownership, USER_NAMESPACE_OWNERSHIP_MAP, USER_NAMESPACE_OWNERSHIP_FOREIGN, USER_NAMESPACE_OWNERSHIP_AUTO) &&
+            arg_uid_shift != 0) {
+                RemountIdmapping mapping;
+
+                switch (arg_userns_ownership) {
+                case USER_NAMESPACE_OWNERSHIP_MAP:
+                        mapping = REMOUNT_IDMAPPING_HOST_ROOT;
+                        break;
+                case USER_NAMESPACE_OWNERSHIP_FOREIGN:
+                        mapping = REMOUNT_IDMAPPING_FOREIGN_WITH_HOST_ROOT;
+                        break;
+                case USER_NAMESPACE_OWNERSHIP_AUTO: {
+                        struct stat st;
+                        if (lstat(arg_directory, &st) < 0)
+                                return log_error_errno(errno, "Failed to stat() container root directory '%s': %m", arg_directory);
+                        r = stat_verify_directory(&st);
+                        if (r < 0)
+                                return log_error_errno(r, "Container root directory '%s' is not a directory: %m", arg_directory);
+                        mapping = uid_is_foreign(st.st_uid) ? REMOUNT_IDMAPPING_FOREIGN_WITH_HOST_ROOT : REMOUNT_IDMAPPING_HOST_ROOT;
+                        break;
+                }
+                default:
+                        assert_not_reached();
+                }
+
+                _cleanup_close_ int idmap_userns_fd = make_userns(
+                                arg_uid_shift,
+                                arg_uid_range,
+                                /* source_owner= */ UID_INVALID,
+                                /* dest_owner= */ UID_INVALID,
+                                mapping);
+                if (idmap_userns_fd >= 0) {
+                        _cleanup_close_ int root_mnt_fd = open_tree_try_drop_idmap(
+                                        AT_FDCWD,
+                                        arg_directory,
+                                        OPEN_TREE_CLONE|OPEN_TREE_CLOEXEC|AT_RECURSIVE);
+                        if (root_mnt_fd >= 0) {
+                                struct mount_attr ma = {
+                                        .attr_set = MOUNT_ATTR_IDMAP | (arg_read_only ? MOUNT_ATTR_RDONLY : 0),
+                                        .userns_fd = idmap_userns_fd,
+                                };
+                                r = RET_NERRNO(mount_setattr(root_mnt_fd, "", AT_EMPTY_PATH|AT_RECURSIVE, &ma, MOUNT_ATTR_SIZE_VER0));
+                                if (r >= 0) {
+                                        r = runfd_move_mount(root_mnt_fd, mntns_fd, "/", /* follow_symlinks= */ false);
+                                        if (r < 0)
+                                                return log_error_errno(r, "Failed to attach idmapped rootfs to runfd: %m");
+                                        idmap = true;
+                                }
+                        } else
+                                r = root_mnt_fd;
+                } else
+                        r = idmap_userns_fd;
+
+                if (!idmap) {
+                        if (r == -EINVAL || ERRNO_IS_NEG_NOT_SUPPORTED(r)) {
+                                if (arg_userns_ownership != USER_NAMESPACE_OWNERSHIP_AUTO)
+                                        return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
+                                                               "ID mapped mounts are apparently not available, sorry.");
+                                log_debug("ID mapped mounts not available, reverting to recursive chown()ing.");
+                                arg_userns_ownership = USER_NAMESPACE_OWNERSHIP_CHOWN;
+                        } else if (r < 0)
+                                return log_error_errno(r, "Failed to set up ID mapped root mount: %m");
+                }
+        }
+
+        if (!idmap) {
+                r = recursive_chown(arg_directory, arg_uid_shift, arg_uid_range);
+                if (r < 0)
+                        return r;
+
+                if (arg_read_only) {
+                        _cleanup_close_ int root_mnt_fd = RET_NERRNO(open_tree(
+                                        AT_FDCWD,
+                                        arg_directory,
+                                        OPEN_TREE_CLONE|OPEN_TREE_CLOEXEC|AT_RECURSIVE));
+                        if (root_mnt_fd < 0)
+                                return log_error_errno(root_mnt_fd, "Failed to clone root directory '%s': %m", arg_directory);
+
+                        struct mount_attr ma = {
+                                .attr_set = MOUNT_ATTR_RDONLY,
+                        };
+                        if (mount_setattr(root_mnt_fd, "", AT_EMPTY_PATH|AT_RECURSIVE, &ma, MOUNT_ATTR_SIZE_VER0) < 0)
+                                return log_error_errno(errno, "Failed to mark root directory '%s' read-only: %m", arg_directory);
+
+                        r = runfd_move_mount(root_mnt_fd, mntns_fd, "/", /* follow_symlinks= */ false);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to attach read-only rootfs to runfd: %m");
+                } else {
+                        r = runfd_clone_mount(AT_FDCWD, arg_directory, mntns_fd, "/", /* follow_symlinks= */ false);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to clone root directory '%s' into runfd: %m", arg_directory);
+                }
+        }
+
+        return 0;
+}
+
+static int runfd_hotplug_custom_bind(int mntns_fd, const CustomMount *m) {
+        _cleanup_free_ char *mount_opts = NULL;
+        unsigned long open_tree_flags = OPEN_TREE_CLONE|OPEN_TREE_CLOEXEC|AT_RECURSIVE;
+        RemountIdmapping idmapping = REMOUNT_IDMAPPING_NONE;
+        int r;
+
+        assert(mntns_fd >= 0);
+        assert(m);
+
+        if (m->options) {
+                r = parse_mount_bind_options(m->options, &open_tree_flags, &mount_opts, &idmapping);
+                if (r < 0)
+                        return r;
+        }
+
+        if (m->rm_rf_tmpdir && arg_userns_mode != USER_NAMESPACE_MANAGED &&
+            chown(m->source, arg_uid_shift, arg_uid_shift) < 0)
+                return log_error_errno(errno, "Failed to chown %s: %m", m->source);
+
+        if (!m->read_only && idmapping == REMOUNT_IDMAPPING_NONE && FLAGS_SET(open_tree_flags, AT_RECURSIVE)) {
+                r = runfd_clone_mount(AT_FDCWD, m->source, mntns_fd, m->destination, /* follow_symlinks= */ false);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to clone bind mount %s to %s: %m", m->source, m->destination);
+                return 0;
+        }
+
+        _cleanup_close_ int fd_clone = idmapping == REMOUNT_IDMAPPING_NONE ?
+                RET_NERRNO(open_tree(AT_FDCWD, m->source, open_tree_flags)) :
+                open_tree_try_drop_idmap(AT_FDCWD, m->source, open_tree_flags);
+        if (fd_clone == -EPERM && idmapping == REMOUNT_IDMAPPING_NONE && FLAGS_SET(open_tree_flags, AT_RECURSIVE)) {
+                r = runfd_clone_mount(AT_FDCWD, m->source, mntns_fd, m->destination, /* follow_symlinks= */ false);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to clone bind mount %s to %s: %m", m->source, m->destination);
+                return 0;
+        }
+        if (fd_clone < 0)
+                return log_error_errno(fd_clone, "Failed to clone %s: %m", m->source);
+
+        struct stat source_st;
+        if (fstat(fd_clone, &source_st) < 0)
+                return log_error_errno(errno, "Failed to stat %s: %m", m->source);
+
+        _cleanup_close_ int map_userns_fd = -EBADF;
+        if (idmapping != REMOUNT_IDMAPPING_NONE) {
+                uid_t dest_uid = arg_uid_shift + (uid_is_valid(m->destination_uid) ? m->destination_uid : 0);
+                map_userns_fd = make_userns(arg_uid_shift, arg_uid_range, source_st.st_uid, dest_uid, idmapping);
+                if (map_userns_fd < 0)
+                        return log_error_errno(map_userns_fd, "Failed to create idmap userns for %s: %m", m->source);
+        }
+
+        struct mount_attr ma = {
+                .attr_set = (m->read_only ? MOUNT_ATTR_RDONLY : 0) | (map_userns_fd >= 0 ? MOUNT_ATTR_IDMAP : 0),
+                .userns_fd = map_userns_fd,
+        };
+        if (ma.attr_set != 0 &&
+            mount_setattr(fd_clone, "", AT_EMPTY_PATH | (FLAGS_SET(open_tree_flags, AT_RECURSIVE) ? AT_RECURSIVE : 0), &ma, MOUNT_ATTR_SIZE_VER0) < 0)
+                return log_error_errno(errno, "Failed to set mount attributes on %s: %m", m->source);
+
+        r = runfd_move_mount(fd_clone, mntns_fd, m->destination, /* follow_symlinks= */ false);
+        if (r < 0)
+                return log_error_errno(r, "Failed to attach bind mount %s to %s: %m", m->source, m->destination);
+
+        return 0;
+}
+
+static int runfd_hotplug_mounts(
+                int runfd_fd,
+                int mntns_fd,
+                const RunfdDevNode *devnodes,
+                size_t n_devnodes,
+                const bool *custom_mount_present,
+                const char *unix_export_host_dir) {
+
+        _cleanup_free_ char *pts_options = NULL;
+        int r;
+
+#if HAVE_SELINUX
+        if (arg_selinux_apifs_context)
+                (void) asprintf(&pts_options,
+                                "newinstance,ptmxmode=0666,mode=" STRINGIFY(TTY_MODE) ",gid=" GID_FMT ",context=\"%s\"",
+                                (gid_t) (arg_uid_shift + TTY_GID),
+                                arg_selinux_apifs_context);
+        else
+#endif
+                (void) asprintf(&pts_options,
+                                "newinstance,ptmxmode=0666,mode=" STRINGIFY(TTY_MODE) ",gid=" GID_FMT,
+                                (gid_t) (arg_uid_shift + TTY_GID));
+        if (!pts_options)
+                return log_oom();
+
+        r = runfd_mount_in_mntns(
+                        LOG_ERR,
+                        runfd_fd,
+                        mntns_fd,
+                        "devpts",
+                        "/dev/pts",
+                        "devpts",
+                        MS_NOSUID|MS_NOEXEC,
+                        pts_options,
+                        /* follow_symlinks= */ false);
+        if (r < 0)
+                return r;
+
+        r = runfd_mount_tmpfs_in_mntns(
+                        runfd_fd,
+                        mntns_fd,
+                        "/dev/shm",
+                        MS_NOSUID|MS_NODEV|MS_STRICTATIME,
+                        "mode=01777" NESTED_TMPFS_LIMITS);
+        if (r < 0)
+                return r;
+
+        (void) runfd_mount_in_mntns(
+                        LOG_DEBUG,
+                        runfd_fd,
+                        mntns_fd,
+                        "mqueue",
+                        "/dev/mqueue",
+                        "mqueue",
+                        MS_NOSUID|MS_NOEXEC|MS_NODEV,
+                        /* options= */ NULL,
+                        /* follow_symlinks= */ false);
+
+        FOREACH_ARRAY(dn, devnodes, n_devnodes) {
+                _cleanup_free_ char *from = NULL, *to = NULL;
+
+                from = path_join("/dev", dn->name);
+                to = path_join("dev", dn->name);
+                if (!from || !to)
+                        return log_oom();
+
+                r = runfd_clone_mount(AT_FDCWD, from, mntns_fd, to, /* follow_symlinks= */ false);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to bind-mount device node %s into runfd: %m", from);
+        }
+
+        if (access("/etc/os-release", F_OK) >= 0)
+                r = runfd_clone_mount(AT_FDCWD, "/etc/os-release", mntns_fd, "run/host/os-release", /* follow_symlinks= */ true);
+        else
+                r = -ENOENT;
+        if (r < 0) {
+                r = runfd_clone_mount(AT_FDCWD, "/usr/lib/os-release", mntns_fd, "run/host/os-release", /* follow_symlinks= */ true);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to bind-mount host os-release into runfd: %m");
+        }
+
+        if (unix_export_host_dir) {
+                /* The host side is a read-only bind mount of a writable superblock. Attaching it across
+                 * user namespaces locks its flags, so the container side must become writable before it
+                 * is attached. */
+                struct mount_attr attr = {
+                        .attr_set = MOUNT_ATTR_NODEV|MOUNT_ATTR_NOEXEC|MOUNT_ATTR_NOSUID|MOUNT_ATTR_NOSYMFOLLOW,
+                        .attr_clr = MOUNT_ATTR_RDONLY,
+                };
+                _cleanup_close_ int unix_export_fd = -EBADF;
+
+                unix_export_fd = open_tree_attr_with_fallback(AT_FDCWD, unix_export_host_dir, OPEN_TREE_CLONE, &attr);
+                if (unix_export_fd < 0)
+                        return log_error_errno(unix_export_fd, "Failed to clone unix-export mount: %m");
+
+                r = runfd_move_mount(unix_export_fd, mntns_fd, "run/host/unix-export", /* follow_symlinks= */ false);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to bind-mount unix-export into runfd: %m");
+        }
+
+        if (arg_delegate_container_ranges > 0)
+                FOREACH_STRING(vl_name, "io.systemd.NamespaceResource", "io.systemd.MountFileSystem") {
+                        _cleanup_free_ char *src = NULL, *dst = NULL;
+
+                        src = path_join("/run/systemd", vl_name);
+                        dst = path_join("run/host", vl_name);
+                        if (!src || !dst)
+                                return log_oom();
+
+                        r = runfd_clone_mount(AT_FDCWD, src, mntns_fd, dst, /* follow_symlinks= */ false);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to bind-mount Varlink socket %s into runfd: %m", src);
+                }
+
+        for (size_t i = 0; i < arg_n_custom_mounts; i++) {
+                const CustomMount *m = &arg_custom_mounts[i];
+
+                if (m->in_userns || path_equal(m->destination, "/") ||
+                    (custom_mount_present && !custom_mount_present[i]))
+                        continue;
+
+                switch (m->type) {
+                case CUSTOM_MOUNT_BIND:
+                        r = runfd_hotplug_custom_bind(mntns_fd, m);
+                        break;
+                case CUSTOM_MOUNT_TMPFS:
+                        r = runfd_mount_tmpfs_in_mntns(
+                                        runfd_fd,
+                                        mntns_fd,
+                                        m->destination,
+                                        MS_NODEV|MS_STRICTATIME,
+                                        m->options);
+                        break;
+                default:
+                        assert_not_reached();
+                }
+                if (r < 0)
+                        return r;
+        }
+
+        return 0;
+}
+
+static int spawn_runfd_container(
+                int *passed_runfd_fd,
+                int *passed_mount_fd,
+                int *passed_userns_fd,
+                Barrier *barrier,
+                int fd_inner_socket_pair[static 2],
+                FDSet *fds,
+                char **fdnames,
+                int *child_netns_fd,
+                const char *unix_export_host_dir,
+                LockFile *uid_shift_lock,
+                int *ret_mntns_fd,
+                int *ret_notify_socket,
+                PidRef *ret_pid) {
+
+        _cleanup_close_ int runfd_fd = -EBADF, ul_userns_fd = -EBADF, ul_mntns_fd = -EBADF, local_mount_fd = -EBADF;
+        _cleanup_strv_free_ char **os_release_pairs = NULL;
+        _cleanup_free_ bool *custom_mount_is_dir = NULL, *custom_mount_present = NULL;
+        RunfdDevNode devnodes[8];
+        size_t n_devnodes = 0;
+        int r;
+
+        assert(passed_runfd_fd);
+        assert(passed_mount_fd);
+        assert(passed_userns_fd);
+        assert(barrier);
+        assert(child_netns_fd);
+        assert(uid_shift_lock);
+        assert(ret_mntns_fd);
+        assert(ret_notify_socket);
+        assert(ret_pid);
+        if (*passed_runfd_fd >= 0) {
+                runfd_fd = TAKE_FD(*passed_runfd_fd);
+                assert(*passed_userns_fd >= 0);
+        } else {
+                if (!can_use_runfd())
+                        return -ENOSYS;
+
+                runfd_fd = runfd_open_checked(RUNFD_AUTOKILL);
+                if (runfd_fd < 0)
+                        return runfd_fd;
+
+                ul_userns_fd = runfd_get_nsfd(runfd_fd, CLONE_NEWUSER);
+                if (ul_userns_fd < 0)
+                        return log_error_errno(ul_userns_fd, "Failed to obtain user namespace from runfd: %m");
+
+                if (arg_userns_mode == USER_NAMESPACE_MANAGED) {
+                        _cleanup_free_ char *userns_name = NULL;
+                        if (asprintf(&userns_name, "nspawn-" PID_FMT "-%s", getpid_cached(), arg_machine) < 0)
+                                return log_oom();
+
+                        r = nsresource_allocate_userns_at_fd(
+                                        /* vl= */ NULL,
+                                        ul_userns_fd,
+                                        userns_name,
+                                        NSRESOURCE_UIDS_64K,
+                                        arg_delegate_container_ranges);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to allocate managed user namespace for runfd: %m");
+
+                        r = userns_get_base_uid(ul_userns_fd, &arg_uid_shift, /* ret_gid= */ NULL);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to determine UID shift from runfd userns: %m");
+
+                        r = mountfsd_mount_directory(
+                                        /* vl= */ NULL,
+                                        arg_directory,
+                                        ul_userns_fd,
+                                        determine_dissect_image_flags(),
+                                        &local_mount_fd);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to mount directory via mountfsd: %m");
+
+                        close_and_replace(*passed_userns_fd, ul_userns_fd);
+                }
+        }
+
+        ul_mntns_fd = runfd_get_nsfd(runfd_fd, CLONE_NEWNS);
+        if (ul_mntns_fd < 0)
+                return log_error_errno(ul_mntns_fd, "Failed to obtain mount namespace from runfd: %m");
+
+        if (!FLAGS_SET(arg_clone_ns_flags, CLONE_NEWIPC)) {
+                r = runfd_share_host_ns(runfd_fd, NAMESPACE_IPC);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to share host IPC namespace with runfd: %m");
+        }
+
+        if (!FLAGS_SET(arg_clone_ns_flags, CLONE_NEWUTS)) {
+                r = runfd_share_host_ns(runfd_fd, NAMESPACE_UTS);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to share host UTS namespace with runfd: %m");
+        }
+
+        if (arg_network_namespace_path) {
+                assert(*child_netns_fd >= 0);
+                r = runfd_share_nsfd(runfd_fd, *child_netns_fd);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to share network namespace with runfd: %m");
+        } else if (!arg_private_network) {
+                r = runfd_share_host_ns(runfd_fd, NAMESPACE_NET);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to share host network namespace with runfd: %m");
+        } else {
+                *child_netns_fd = runfd_get_nsfd(runfd_fd, CLONE_NEWNET);
+                if (*child_netns_fd < 0)
+                        return log_error_errno(*child_netns_fd, "Failed to obtain network namespace from runfd: %m");
+        }
+
+        if (!arg_use_cgns) {
+                r = runfd_share_host_ns(runfd_fd, NAMESPACE_CGROUP);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to share host cgroup namespace with runfd: %m");
+        }
+
+        if (arg_userns_mode != USER_NAMESPACE_MANAGED) {
+                r = determine_uid_shift(arg_directory);
+                if (r < 0)
+                        return r;
+
+                if (arg_userns_mode == USER_NAMESPACE_PICK) {
+                        r = uid_shift_pick(&arg_uid_shift, uid_shift_lock);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to pick suitable UID/GID range: %m");
+                }
+
+                struct userns_idmap_extent extent = {
+                        .first = 0,
+                        .lower_first = arg_uid_shift,
+                        .count = arg_uid_range,
+                };
+                r = userns_set_idmap_extents(
+                                ul_userns_fd, &extent, 1, &extent, 1,
+                                /* projid_extents= */ NULL, /* n_projid_extents= */ 0,
+                                /* setgroups_deny= */ false);
+                if (ERRNO_IS_NEG_NOT_SUPPORTED(r))
+                        return r;
+                if (r < 0)
+                        return log_error_errno(r, "Failed to configure runfd user namespace ID mapping: %m");
+
+                log_full(arg_quiet ? LOG_DEBUG : LOG_INFO,
+                         "Selected user namespace base " UID_FMT " and range " UID_FMT ".", arg_uid_shift, arg_uid_range);
+
+                r = setup_machine_id(arg_directory);
+                if (r < 0)
+                        return r;
+
+                if (!arg_read_only) {
+                        (void) setup_timezone(arg_directory);
+                        (void) setup_resolv_conf(arg_directory);
+                }
+
+                r = runfd_attach_privileged_rootfs(ul_mntns_fd);
+                if (r < 0)
+                        return r;
+        } else {
+                int mfd = local_mount_fd >= 0 ? local_mount_fd : *passed_mount_fd;
+                assert(mfd >= 0);
+
+                if (sd_id128_is_null(arg_uuid)) {
+                        r = sd_id128_randomize(&arg_uuid);
+                        if (r < 0)
+                                return log_error_errno(r, "Failed to acquire randomized machine UUID: %m");
+                }
+
+                r = runfd_move_mount(mfd, ul_mntns_fd, "/", /* follow_symlinks= */ false);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to attach managed root directory to runfd: %m");
+
+                if (local_mount_fd >= 0)
+                        local_mount_fd = safe_close(local_mount_fd);
+                else
+                        *passed_mount_fd = safe_close(*passed_mount_fd);
+        }
+
+        /* Pre-mount top-level API filesystems directly into the runfd mount namespace before spawning PID 1. */
+        r = runfd_mount_in_mntns(
+                        LOG_ERR,
+                        runfd_fd,
+                        ul_mntns_fd,
+                        "proc",
+                        "/proc",
+                        "proc",
+                        MS_NOSUID|MS_NOEXEC|MS_NODEV,
+                        /* options= */ NULL,
+                        /* follow_symlinks= */ false);
+        if (r < 0)
+                return r;
+
+        static const struct {
+                const char *where;
+                unsigned long flags;
+                const char *options;
+        } tmpfs_mounts[] = {
+                { "/tmp", MS_NOSUID|MS_NODEV|MS_STRICTATIME, "mode=01777" NESTED_TMPFS_LIMITS },
+                { "/dev", MS_NOSUID|MS_STRICTATIME,          "mode=0755"  TMPFS_LIMITS_PRIVATE_DEV },
+                { "/run", MS_NOSUID|MS_NODEV|MS_STRICTATIME, "mode=0755"  TMPFS_LIMITS_RUN },
+                { "/sys", MS_NOSUID|MS_NOEXEC|MS_NODEV,      "mode=0555"  TMPFS_LIMITS_SYS },
+        };
+        FOREACH_ELEMENT(m, tmpfs_mounts) {
+                if (streq(m->where, "/tmp") && !FLAGS_SET(arg_mount_settings, MOUNT_APPLY_TMPFS_TMP))
+                        continue;
+
+                r = runfd_mount_tmpfs_in_mntns(runfd_fd, ul_mntns_fd, m->where, m->flags, m->options);
+                if (r < 0)
+                        return r;
+        }
+
+        r = runfd_collect_devnodes(devnodes, &n_devnodes);
+        if (r < 0)
+                return r;
+
+        if (arg_n_custom_mounts > 0) {
+                custom_mount_is_dir = new0(bool, arg_n_custom_mounts);
+                custom_mount_present = new0(bool, arg_n_custom_mounts);
+                if (!custom_mount_is_dir || !custom_mount_present)
+                        return log_oom();
+
+                for (size_t i = 0; i < arg_n_custom_mounts; i++) {
+                        const CustomMount *m = &arg_custom_mounts[i];
+                        struct stat st;
+
+                        custom_mount_present[i] = true;
+
+                        if (m->in_userns || m->type != CUSTOM_MOUNT_BIND || !m->source)
+                                continue;
+
+                        if (stat(m->source, &st) < 0) {
+                                if (errno == ENOENT && m->graceful) {
+                                        custom_mount_present[i] = false;
+                                        continue;
+                                }
+                                return log_error_errno(errno, "Failed to stat %s: %m", m->source);
+                        }
+
+                        custom_mount_is_dir[i] = S_ISDIR(st.st_mode);
+                }
+        }
+
+        (void) load_os_release_pairs_with_prefix("/", "container_host_", &os_release_pairs);
+        (void) reset_audit_loginuid();
+
+        RunfdChildContext child_ctx = {
+                .devnodes = devnodes,
+                .n_devnodes = n_devnodes,
+                .custom_mount_is_dir = custom_mount_is_dir,
+                .custom_mount_present = custom_mount_present,
+                .has_unix_export = unix_export_host_dir != NULL,
+        };
+        r = runfd_clone_into(runfd_fd, /* extra_flags= */ 0, /* cgroup_fd= */ -EBADF, ret_pid);
+        if (r < 0)
+                return log_error_errno(r, "Failed to clone init process into runfd: %m");
+        if (r == 0) {
+                in_runfd_child = true;
+                block_dlopen();
+                barrier_set_role(barrier, BARRIER_CHILD);
+
+                runfd_fd = safe_close(runfd_fd);
+                ul_userns_fd = safe_close(ul_userns_fd);
+                ul_mntns_fd = safe_close(ul_mntns_fd);
+                *child_netns_fd = safe_close(*child_netns_fd);
+                fd_inner_socket_pair[0] = safe_close(fd_inner_socket_pair[0]);
+
+                (void) reset_all_signal_handlers();
+                (void) reset_signal_mask();
+                (void) prctl_safe(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+
+                r = inner_child(barrier, fd_inner_socket_pair[1], fds, fdnames, os_release_pairs, &child_ctx);
+                _exit(r < 0 ? EXIT_FAILURE : EXIT_SUCCESS);
+        }
+
+        barrier_set_role(barrier, BARRIER_PARENT);
+        fdset_close(fds, /* async= */ false);
+        fd_inner_socket_pair[1] = safe_close(fd_inner_socket_pair[1]);
+
+        _cleanup_close_ int notify_socket = receive_one_fd(fd_inner_socket_pair[0], /* flags= */ 0);
+        if (notify_socket < 0)
+                return log_error_errno(notify_socket, "Failed to receive notification socket from runfd init: %m");
+
+        if (!barrier_place_and_sync(barrier)) /* #1 */
+                return log_error_errno(SYNTHETIC_ERRNO(ESRCH), "Runfd init died too early.");
+
+        r = runfd_hotplug_mounts(runfd_fd, ul_mntns_fd, devnodes, n_devnodes, custom_mount_present, unix_export_host_dir);
+        if (r < 0)
+                return r;
+
+        (void) barrier_place(barrier); /* #2 */
+
+        log_debug("Runfd init process invoked as PID " PID_FMT, ret_pid->pid);
+        *ret_mntns_fd = TAKE_FD(ul_mntns_fd);
+        *ret_notify_socket = TAKE_FD(notify_socket);
+        return TAKE_FD(runfd_fd);
+}
+
 static int spawn_legacy_container(
                 const char *directory,
                 int mount_fd,
@@ -5622,10 +6605,11 @@ static int spawn_legacy_container(
 static int run_container(
                 const char *runtime_dir,
                 const char *directory,
-                int mount_fd,
+                int *mount_fd,
                 DissectedImage *dissected_image,
                 MStack *mstack,
-                int userns_fd,
+                int *userns_fd,
+                int *runfd_fd,
                 FDSet *fds,
                 char **fdnames,
                 char veth_name[IFNAMSIZ],
@@ -5636,7 +6620,7 @@ static int run_container(
                 int *ret) {
 
         _cleanup_(release_lock_file) LockFile uid_shift_lock = LOCK_FILE_INIT;
-        _cleanup_close_ int etc_passwd_lock = -EBADF;
+        _cleanup_close_ int etc_passwd_lock = -EBADF, active_runfd_fd = -EBADF;
         _cleanup_close_pair_ int fd_inner_socket_pair[2] = EBADF_PAIR;
 
         _cleanup_close_ int notify_socket = -EBADF, mntns_fd = -EBADF, fd_kmsg_fifo = -EBADF;
@@ -5658,6 +6642,9 @@ static int run_container(
 
         assert(runtime_dir);
         assert(directory);
+        assert(mount_fd);
+        assert(userns_fd);
+        assert(runfd_fd);
         assert(veth_name);
         assert(veth_created);
         assert(expose_args);
@@ -5713,15 +6700,46 @@ static int run_container(
                                                "Path %s doesn't refer to a network namespace, refusing.", arg_network_namespace_path);
         }
 
-        notify_socket = spawn_legacy_container(
-                        directory, mount_fd, dissected_image, mstack, userns_fd, &barrier,
-                        fd_inner_socket_pair, fds, fdnames, child_netns_fd, unix_export_host_dir,
-                        &uid_shift_lock, bind_user_uid, n_bind_user_uid, &mntns_fd, pid);
-        if (notify_socket < 0)
-                return notify_socket;
+        if (*runfd_fd >= 0 ||
+            (can_use_runfd() && (arg_userns_mode != USER_NAMESPACE_MANAGED || *mount_fd < 0))) {
+                active_runfd_fd = spawn_runfd_container(
+                                runfd_fd,
+                                mount_fd,
+                                userns_fd,
+                                &barrier,
+                                fd_inner_socket_pair,
+                                fds,
+                                fdnames,
+                                &child_netns_fd,
+                                unix_export_host_dir,
+                                &uid_shift_lock,
+                                &mntns_fd,
+                                &notify_socket,
+                                pid);
+                if (active_runfd_fd < 0) {
+                        /* Legacy startup needs the original mount, barrier and inner socket pair. */
+                        if (fd_inner_socket_pair[1] < 0 || pidref_is_set(pid) ||
+                            (arg_userns_mode == USER_NAMESPACE_MANAGED && *mount_fd < 0) ||
+                            (!ERRNO_IS_NEG_NOT_SUPPORTED(active_runfd_fd) &&
+                             !ERRNO_IS_NEG_PRIVILEGE(active_runfd_fd)))
+                                return active_runfd_fd;
+
+                        if (!arg_network_namespace_path)
+                                child_netns_fd = safe_close(child_netns_fd);
+                }
+        }
+
+        if (active_runfd_fd < 0) {
+                notify_socket = spawn_legacy_container(
+                                directory, *mount_fd, dissected_image, mstack, *userns_fd, &barrier,
+                                fd_inner_socket_pair, fds, fdnames, child_netns_fd, unix_export_host_dir,
+                                &uid_shift_lock, bind_user_uid, n_bind_user_uid, &mntns_fd, pid);
+                if (notify_socket < 0)
+                        return notify_socket;
+        }
 
         if (arg_private_network) {
-                if (!arg_network_namespace_path) {
+                if (!arg_network_namespace_path && active_runfd_fd < 0) {
                         /* Wait until the child has unshared its network namespace. */
                         if (!barrier_place_and_sync(&barrier)) /* #3 */
                                 return log_error_errno(SYNTHETIC_ERRNO(ESRCH), "Child died too early");
@@ -5751,7 +6769,7 @@ static int run_container(
 
                                 r = nsresource_add_netif_veth(
                                                 /* vl= */ NULL,
-                                                userns_fd,
+                                                *userns_fd,
                                                 child_netns_fd,
                                                 /* namespace_ifname= */ NULL,
                                                 &host_ifname,
@@ -5847,7 +6865,7 @@ static int run_container(
                                 pid,
                                 arg_keep_unit,
                                 arg_uid_shift,
-                                userns_fd,
+                                *userns_fd,
                                 arg_userns_mode);
                 if (r < 0)
                         return r;
@@ -5922,7 +6940,7 @@ static int run_container(
                                 pid,
                                 arg_keep_unit,
                                 arg_uid_shift,
-                                userns_fd,
+                                *userns_fd,
                                 arg_userns_mode);
                 if (r < 0)
                         return r;
@@ -5968,7 +6986,7 @@ static int run_container(
         if (!barrier_sync(&barrier)) /* #5.1 */
                 return log_error_errno(SYNTHETIC_ERRNO(ESRCH), "Child died too early.");
 
-        if (!IN_SET(arg_userns_mode, USER_NAMESPACE_NO, USER_NAMESPACE_MANAGED)) {
+        if (active_runfd_fd < 0 && !IN_SET(arg_userns_mode, USER_NAMESPACE_NO, USER_NAMESPACE_MANAGED)) {
                 r = wipe_fully_visible_api_fs(mntns_fd);
                 if (r < 0)
                         return r;
@@ -6020,6 +7038,8 @@ static int run_container(
 
         /* Exit when the child exits */
         (void) sd_event_add_signal(event, /* ret= */ NULL, SIGCHLD, on_sigchld, pid);
+        if (active_runfd_fd >= 0)
+                (void) sd_event_add_io(event, /* ret= */ NULL, active_runfd_fd, EPOLLHUP, on_runfd_hup, /* userdata= */ NULL);
 
         /* Retrieve the kmsg fifo allocated by inner child */
         fd_kmsg_fifo = receive_one_fd(fd_inner_socket_pair[0], /* flags= */ 0);
@@ -6142,6 +7162,8 @@ static int run_container(
                 terminate_scope(runtime_bus, arg_machine);
 
         /* Normally redundant, but better safe than sorry */
+        if (active_runfd_fd >= 0)
+                (void) runfd_send_signal(active_runfd_fd, SIGKILL);
         (void) pidref_kill(pid, SIGKILL);
 
         fd_kmsg_fifo = safe_close(fd_kmsg_fifo);
@@ -6156,7 +7178,7 @@ static int run_container(
                         return r;
         }
 
-        r = wait_for_container(pid, &container_status);
+        r = wait_for_container(pid, active_runfd_fd, &container_status);
 
         /* Tell machined that we are gone. */
         unregister_machine_with_fallback_and_log(&machine_ctx, arg_machine);
@@ -6398,7 +7420,7 @@ static int acquire_listen_fdnames(FDSet *fds, char ***ret) {
 
 static int run(int argc, char *argv[]) {
         bool remove_image = false, veth_created = false;
-        _cleanup_close_ int master = -EBADF, userns_fd = -EBADF, mount_fd = -EBADF;
+        _cleanup_close_ int master = -EBADF, userns_fd = -EBADF, mount_fd = -EBADF, runfd_fd = -EBADF;
         _cleanup_fdset_free_ FDSet *fds = NULL;
         _cleanup_strv_free_ char **fdnames = NULL;
         int r, ret = EXIT_SUCCESS;
@@ -6559,14 +7581,43 @@ static int run(int argc, char *argv[]) {
                         goto finish;
                 }
 
-                userns_fd = nsresource_allocate_userns_full(
-                                nsresource_link,
-                                userns_name,
-                                NSRESOURCE_UIDS_64K,
-                                arg_delegate_container_ranges);
-                if (userns_fd < 0) {
-                        r = log_error_errno(userns_fd, "Failed to allocate user namespace with 64K users: %m");
-                        goto finish;
+                if (can_use_runfd()) {
+                        runfd_fd = runfd_open_checked(RUNFD_AUTOKILL);
+                        if (runfd_fd < 0 &&
+                            !ERRNO_IS_NEG_NOT_SUPPORTED(runfd_fd) &&
+                            !ERRNO_IS_NEG_PRIVILEGE(runfd_fd)) {
+                                r = log_error_errno(runfd_fd, "Failed to open runfd container: %m");
+                                goto finish;
+                        }
+                }
+
+                if (runfd_fd >= 0) {
+                        userns_fd = runfd_get_nsfd(runfd_fd, CLONE_NEWUSER);
+                        if (userns_fd < 0) {
+                                r = log_error_errno(userns_fd, "Failed to obtain user namespace from runfd: %m");
+                                goto finish;
+                        }
+
+                        r = nsresource_allocate_userns_at_fd(
+                                        nsresource_link,
+                                        userns_fd,
+                                        userns_name,
+                                        NSRESOURCE_UIDS_64K,
+                                        arg_delegate_container_ranges);
+                        if (r < 0) {
+                                log_error_errno(r, "Failed to allocate user namespace with 64K users: %m");
+                                goto finish;
+                        }
+                } else {
+                        userns_fd = nsresource_allocate_userns_full(
+                                        nsresource_link,
+                                        userns_name,
+                                        NSRESOURCE_UIDS_64K,
+                                        arg_delegate_container_ranges);
+                        if (userns_fd < 0) {
+                                r = log_error_errno(userns_fd, "Failed to allocate user namespace with 64K users: %m");
+                                goto finish;
+                        }
                 }
 
                 r = userns_get_base_uid(userns_fd, &arg_uid_shift, /* ret_gid= */ NULL);
@@ -6991,10 +8042,11 @@ static int run(int argc, char *argv[]) {
                 r = run_container(
                                 runtime_dir,
                                 rootdir,
-                                mount_fd,
+                                &mount_fd,
                                 dissected_image,
                                 mstack,
-                                userns_fd,
+                                &userns_fd,
+                                &runfd_fd,
                                 fds,
                                 fdnames,
                                 veth_name,
