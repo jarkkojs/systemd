@@ -120,4 +120,45 @@ struct ns_id_req {
 /* List of all ns_id_req versions. */
 #define NS_ID_REQ_SIZE_VER0 32 /* sizeof first published struct */
 
+/**
+ * struct userns_idmap_extent - Single ID mapping range
+ * @first: First ID inside the target namespace.
+ * @lower_first: Corresponding first ID in the parent namespace.
+ * @count: Number of consecutive IDs in this extent.
+ * @reserved: Must be zero.
+ */
+struct userns_idmap_extent {
+	__u32 first;
+	__u32 lower_first;
+	__u32 count;
+	__u32 reserved;
+};
+
+/* Flags for userns_set_idmap(). */
+enum userns_flags {
+	USERNS_SETGROUPS_ALLOWED = (1 << 0),
+};
+
+/**
+ * struct userns_idmap - Atomic ID mapping configuration for userns_set_idmap()
+ * @nr_uid_extents: Number of UID extents (0 to skip).
+ * @nr_gid_extents: Number of GID extents (0 to skip).
+ * @nr_projid_extents: Number of project ID extents (0 to skip).
+ * @reserved: Must be zero.
+ * @uid_extents: Pointer to array of struct userns_idmap_extent for UIDs.
+ * @gid_extents: Pointer to array of struct userns_idmap_extent for GIDs.
+ * @projid_extents: Pointer to array of struct userns_idmap_extent for projids.
+ */
+struct userns_idmap {
+	__u32 nr_uid_extents;
+	__u32 nr_gid_extents;
+	__u32 nr_projid_extents;
+	__u32 reserved;
+	__aligned_u64 uid_extents;
+	__aligned_u64 gid_extents;
+	__aligned_u64 projid_extents;
+};
+
+#define USERNS_IDMAP_SIZE_VER0 40 /* sizeof first published struct */
+
 #endif /* __LINUX_NSFS_H */
