@@ -20,3 +20,4 @@ int allocate_scope(
                 StartMode start_mode,
                 AllocateScopeFlags flags);
 int terminate_scope(sd_bus *bus, const char *machine_name);
+int scope_allow_device(sd_bus *bus, const char *machine_name, const char *devnode, bool read_only);

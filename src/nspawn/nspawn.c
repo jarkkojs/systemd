@@ -16,6 +16,7 @@
 
 #include "sd-bus.h"
 #include "sd-daemon.h"
+#include "sd-device.h"
 #include "sd-event.h"
 #include "sd-id128.h"
 #include "sd-json.h"
@@ -45,6 +46,8 @@
 #include "cryptsetup-util.h"
 #include "daemon-util.h"
 #include "dev-setup.h"
+#include "device-monitor-private.h"
+#include "device-util.h"
 #include "devnum-util.h"
 #include "discover-image.h"
 #include "dissect-image.h"
@@ -5909,7 +5912,7 @@ static int runfd_attach_privileged_rootfs(int mntns_fd) {
         return 0;
 }
 
-static int runfd_hotplug_custom_bind(int mntns_fd, const CustomMount *m) {
+static int runfd_hotplug_custom_bind(int mntns_fd, const CustomMount *m, bool allow_rw_fallback) {
         _cleanup_free_ char *mount_opts = NULL;
         unsigned long open_tree_flags = OPEN_TREE_CLONE|OPEN_TREE_CLOEXEC|AT_RECURSIVE;
         RemountIdmapping idmapping = REMOUNT_IDMAPPING_NONE;
@@ -5938,7 +5941,7 @@ static int runfd_hotplug_custom_bind(int mntns_fd, const CustomMount *m) {
         _cleanup_close_ int fd_clone = idmapping == REMOUNT_IDMAPPING_NONE ?
                 RET_NERRNO(open_tree(AT_FDCWD, m->source, open_tree_flags)) :
                 open_tree_try_drop_idmap(AT_FDCWD, m->source, open_tree_flags);
-        if (fd_clone == -EPERM && idmapping == REMOUNT_IDMAPPING_NONE && FLAGS_SET(open_tree_flags, AT_RECURSIVE)) {
+        if (fd_clone == -EPERM && (!m->read_only || allow_rw_fallback) && idmapping == REMOUNT_IDMAPPING_NONE && FLAGS_SET(open_tree_flags, AT_RECURSIVE)) {
                 r = runfd_clone_mount(AT_FDCWD, m->source, mntns_fd, m->destination, /* follow_symlinks= */ false);
                 if (r < 0)
                         return log_error_errno(r, "Failed to clone bind mount %s to %s: %m", m->source, m->destination);
@@ -6097,7 +6100,7 @@ static int runfd_hotplug_mounts(
 
                 switch (m->type) {
                 case CUSTOM_MOUNT_BIND:
-                        r = runfd_hotplug_custom_bind(mntns_fd, m);
+                        r = runfd_hotplug_custom_bind(mntns_fd, m, /* allow_rw_fallback= */ true);
                         break;
                 case CUSTOM_MOUNT_TMPFS:
                         r = runfd_mount_tmpfs_in_mntns(
@@ -6117,6 +6120,274 @@ static int runfd_hotplug_mounts(
         return 0;
 }
 
+typedef struct RunfdHotplugContext {
+        int mntns_fd;
+        const PidRef *pid;
+        sd_bus *runtime_bus;
+        bool scope_allocated;
+        bool fuse_mounted;
+        bool tun_mounted;
+} RunfdHotplugContext;
+
+static bool runfd_needs_device_hotplug(bool fuse_present, bool tun_present) {
+        if (!fuse_present || !tun_present)
+                return true;
+
+        FOREACH_ARRAY(m, arg_custom_mounts, arg_n_custom_mounts)
+                if (!m->in_userns && m->type == CUSTOM_MOUNT_BIND && m->source &&
+                    path_startswith(m->source, "/dev/") && !path_equal(m->destination, "/"))
+                        return true;
+
+        return false;
+}
+
+static int runfd_ensure_container_devnode_target(
+                const PidRef *pid,
+                const char *destination,
+                const struct stat *st) {
+
+        _cleanup_free_ char *parent_dir = NULL, *dest_fn = NULL;
+        _cleanup_close_ int root_fd = -EBADF, dest_fd = -EBADF;
+        uid_t uid_shift = uid_is_valid(arg_uid_shift) ? arg_uid_shift : 0;
+        gid_t gid_shift = (gid_t) uid_shift;
+        int r;
+
+        assert(pidref_is_set(pid));
+        assert(destination);
+        assert(st);
+
+        r = pidref_namespace_open(
+                        pid,
+                        /* ret_pidns_fd= */ NULL,
+                        /* ret_mntns_fd= */ NULL,
+                        /* ret_netns_fd= */ NULL,
+                        /* ret_userns_fd= */ NULL,
+                        &root_fd);
+        if (r < 0)
+                return r;
+
+        r = path_extract_directory(destination, &parent_dir);
+        if (r >= 0) {
+                r = mkdir_p_root(FORMAT_PROC_FD_PATH(root_fd), parent_dir, uid_shift, gid_shift, 0755);
+                if (r < 0 && r != -EROFS)
+                        return r;
+        } else if (!IN_SET(r, -EADDRNOTAVAIL, -EDESTADDRREQ))
+                return r;
+
+        r = chaseat(root_fd, root_fd, destination, CHASE_PARENT|CHASE_EXTRACT_FILENAME_HARDER, &dest_fn, &dest_fd);
+        if (r < 0)
+                return r;
+
+        r = make_mount_point_inode_from_mode(dest_fd, dest_fn, st->st_mode, 0600);
+        if (r >= 0 && uid_shift != 0)
+                (void) fchownat(dest_fd, dest_fn, uid_shift, gid_shift, AT_SYMLINK_NOFOLLOW);
+
+        if (S_ISCHR(st->st_mode) || S_ISBLK(st->st_mode)) {
+                const char *type_dir = S_ISCHR(st->st_mode) ? "/dev/char" : "/dev/block";
+                _cleanup_close_ int type_fd = -EBADF;
+                _cleanup_free_ char *target = NULL;
+                char devnum_str[DEVNUM_STR_MAX];
+                const char *rel;
+
+                r = mkdir_p_root(FORMAT_PROC_FD_PATH(root_fd), type_dir, uid_shift, gid_shift, 0755);
+                if (r >= 0)
+                        r = chaseat(root_fd, root_fd, type_dir, CHASE_MUST_BE_DIRECTORY, /* ret_path= */ NULL, &type_fd);
+                if (r >= 0) {
+                        xsprintf(devnum_str, DEVNUM_FORMAT_STR, DEVNUM_FORMAT_VAL(st->st_rdev));
+                        rel = path_startswith(destination, "/dev/");
+                        target = rel ? path_join("..", rel) : strdup(destination);
+                        if (!target)
+                                return -ENOMEM;
+
+                        (void) unlinkat(type_fd, devnum_str, 0);
+                        if (symlinkat(target, type_fd, devnum_str) >= 0 && uid_shift != 0)
+                                (void) fchownat(type_fd, devnum_str, uid_shift, gid_shift, AT_SYMLINK_NOFOLLOW);
+                }
+        }
+
+        return 0;
+}
+
+static int runfd_hotplug_custom_dev_mount(const RunfdHotplugContext *ctx, const CustomMount *m) {
+        _cleanup_free_ char *chased_src = NULL;
+        struct stat st;
+        int r;
+
+        assert(ctx);
+        assert(m);
+
+        r = chase_and_stat(m->source, /* root= */ NULL, /* chase_flags= */ 0, &chased_src, &st);
+        if (r == -ENOENT)
+                return 0;
+        if (r < 0)
+                return log_warning_errno(r, "Failed to stat hotplug bind source %s, ignoring: %m", m->source);
+
+        if (ctx->scope_allocated && ctx->runtime_bus && (S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)))
+                (void) scope_allow_device(ctx->runtime_bus, arg_machine, chased_src, m->read_only);
+
+        r = runfd_ensure_container_devnode_target(ctx->pid, m->destination, &st);
+        if (r < 0)
+                return log_warning_errno(r, "Failed to prepare container target %s for %s, ignoring: %m", m->destination, m->source);
+
+        r = runfd_hotplug_custom_bind(ctx->mntns_fd, m, /* allow_rw_fallback= */ false);
+        if (r < 0)
+                return r;
+
+        log_debug("Hotplugged %s -> %s into runfd container.", m->source, m->destination);
+        return 1;
+}
+
+static int runfd_hotplug_api_devnode(RunfdHotplugContext *ctx, const char *name, bool *already_mounted) {
+        _cleanup_free_ char *from = NULL, *dest = NULL;
+        _cleanup_close_ int fd = -EBADF;
+        struct stat st;
+        int r;
+
+        assert(ctx);
+        assert(name);
+        assert(already_mounted);
+
+        from = path_join("/dev", name);
+        dest = path_join("/dev", name);
+        if (!from || !dest)
+                return log_oom();
+
+        fd = xopenat(AT_FDCWD, from, O_RDWR);
+        if (fd < 0)
+                return 0;
+
+        if (fstat(fd, &st) < 0)
+                return 0;
+        if (stat_verify_device_node(&st) < 0)
+                return 0;
+
+        if (ctx->scope_allocated && ctx->runtime_bus)
+                (void) scope_allow_device(ctx->runtime_bus, arg_machine, from, /* read_only= */ false);
+
+        r = runfd_ensure_container_devnode_target(ctx->pid, dest, &st);
+        if (r < 0)
+                return log_warning_errno(r, "Failed to prepare container device node %s, ignoring: %m", dest);
+
+        r = runfd_clone_mount(AT_FDCWD, from, ctx->mntns_fd, dest, /* follow_symlinks= */ false);
+        if (r < 0)
+                return log_warning_errno(r, "Failed to hotplug API device node %s, ignoring: %m", from);
+
+        *already_mounted = true;
+        log_debug("Hotplugged API device node %s into runfd container.", from);
+        return 1;
+}
+
+static bool device_matches_source(sd_device *dev, const char *devname, const char *source) {
+        _cleanup_free_ char *chased = NULL;
+
+        assert(dev);
+        assert(devname);
+        assert(source);
+
+        if (path_equal(source, devname))
+                return true;
+
+        FOREACH_DEVICE_DEVLINK(dev, devlink)
+                if (path_equal(source, devlink))
+                        return true;
+
+        if (chase(source, /* root= */ NULL, /* flags= */ 0, &chased, /* ret_fd= */ NULL) >= 0 &&
+            path_equal(chased, devname))
+                return true;
+
+        return false;
+}
+
+static int on_runfd_device_event(sd_device_monitor *monitor, sd_device *dev, void *userdata) {
+        RunfdHotplugContext *ctx = ASSERT_PTR(userdata);
+        sd_device_action_t action;
+        const char *devname;
+
+        assert(dev);
+
+        if (sd_device_get_action(dev, &action) < 0 ||
+            !IN_SET(action, SD_DEVICE_ADD, SD_DEVICE_CHANGE, SD_DEVICE_ONLINE))
+                return 0;
+
+        if (sd_device_get_devname(dev, &devname) < 0)
+                return 0;
+
+        if (!ctx->fuse_mounted && path_equal(devname, "/dev/fuse"))
+                (void) runfd_hotplug_api_devnode(ctx, "fuse", &ctx->fuse_mounted);
+        if (!ctx->tun_mounted && path_equal(devname, "/dev/net/tun"))
+                (void) runfd_hotplug_api_devnode(ctx, "net/tun", &ctx->tun_mounted);
+
+        FOREACH_ARRAY(m, arg_custom_mounts, arg_n_custom_mounts) {
+                if (m->in_userns || m->type != CUSTOM_MOUNT_BIND || !m->source ||
+                    !path_startswith(m->source, "/dev/") || path_equal(m->destination, "/"))
+                        continue;
+
+                if (device_matches_source(dev, devname, m->source))
+                        (void) runfd_hotplug_custom_dev_mount(ctx, m);
+        }
+
+        return 0;
+}
+
+static int setup_runfd_device_monitor(
+                sd_event *event,
+                RunfdHotplugContext *ctx,
+                const bool *custom_mount_present,
+                sd_device_monitor **ret) {
+
+        _cleanup_(sd_device_monitor_unrefp) sd_device_monitor *m = NULL;
+        MonitorNetlinkGroup group;
+        int r;
+
+        assert(event);
+        assert(ctx);
+        assert(ret);
+
+        if (!runfd_needs_device_hotplug(ctx->fuse_mounted, ctx->tun_mounted)) {
+                *ret = NULL;
+                return 0;
+        }
+
+        group = access("/run/udev/control", F_OK) >= 0 ? MONITOR_GROUP_UDEV : MONITOR_GROUP_KERNEL;
+        r = device_monitor_new_full(&m, group, -EBADF);
+        if (r < 0) {
+                log_debug_errno(r, "Failed to allocate udev device monitor for container hotplug, ignoring: %m");
+                *ret = NULL;
+                return 0;
+        }
+
+        (void) sd_device_monitor_set_description(m, "nspawn-hotplug");
+
+        r = sd_device_monitor_attach_event(m, event);
+        if (r < 0)
+                return log_error_errno(r, "Failed to attach device monitor to event loop: %m");
+
+        r = sd_device_monitor_start(m, on_runfd_device_event, ctx);
+        if (r < 0)
+                return log_error_errno(r, "Failed to start device monitor: %m");
+
+        /* Reconcile devices that may have appeared before the netlink monitor started. */
+        if (!ctx->fuse_mounted)
+                (void) runfd_hotplug_api_devnode(ctx, "fuse", &ctx->fuse_mounted);
+        if (!ctx->tun_mounted)
+                (void) runfd_hotplug_api_devnode(ctx, "net/tun", &ctx->tun_mounted);
+
+        for (size_t i = 0; i < arg_n_custom_mounts; i++) {
+                const CustomMount *cm = &arg_custom_mounts[i];
+
+                if (custom_mount_present && custom_mount_present[i])
+                        continue;
+                if (cm->in_userns || cm->type != CUSTOM_MOUNT_BIND || !cm->source ||
+                    !path_startswith(cm->source, "/dev/") || path_equal(cm->destination, "/"))
+                        continue;
+
+                (void) runfd_hotplug_custom_dev_mount(ctx, cm);
+        }
+
+        *ret = TAKE_PTR(m);
+        return 0;
+}
+
 static int spawn_runfd_container(
                 int *passed_runfd_fd,
                 int *passed_mount_fd,
@@ -6130,6 +6401,9 @@ static int spawn_runfd_container(
                 LockFile *uid_shift_lock,
                 int *ret_mntns_fd,
                 int *ret_notify_socket,
+                bool **ret_custom_mount_present,
+                bool *ret_fuse_present,
+                bool *ret_tun_present,
                 PidRef *ret_pid) {
 
         _cleanup_close_ int runfd_fd = -EBADF, ul_userns_fd = -EBADF, ul_mntns_fd = -EBADF, local_mount_fd = -EBADF;
@@ -6137,6 +6411,7 @@ static int spawn_runfd_container(
         _cleanup_free_ bool *custom_mount_is_dir = NULL, *custom_mount_present = NULL;
         RunfdDevNode devnodes[8];
         size_t n_devnodes = 0;
+        bool fuse_present = false, tun_present = false;
         int r;
 
         assert(passed_runfd_fd);
@@ -6147,6 +6422,9 @@ static int spawn_runfd_container(
         assert(uid_shift_lock);
         assert(ret_mntns_fd);
         assert(ret_notify_socket);
+        assert(ret_custom_mount_present);
+        assert(ret_fuse_present);
+        assert(ret_tun_present);
         assert(ret_pid);
         if (*passed_runfd_fd >= 0) {
                 runfd_fd = TAKE_FD(*passed_runfd_fd);
@@ -6328,6 +6606,13 @@ static int spawn_runfd_container(
         if (r < 0)
                 return r;
 
+        FOREACH_ARRAY(dn, devnodes, n_devnodes) {
+                if (streq(dn->name, "fuse"))
+                        fuse_present = true;
+                else if (streq(dn->name, "net/tun"))
+                        tun_present = true;
+        }
+
         if (arg_n_custom_mounts > 0) {
                 custom_mount_is_dir = new0(bool, arg_n_custom_mounts);
                 custom_mount_present = new0(bool, arg_n_custom_mounts);
@@ -6344,7 +6629,7 @@ static int spawn_runfd_container(
                                 continue;
 
                         if (stat(m->source, &st) < 0) {
-                                if (errno == ENOENT && m->graceful) {
+                                if (errno == ENOENT && (m->graceful || path_startswith(m->source, "/dev/"))) {
                                         custom_mount_present[i] = false;
                                         continue;
                                 }
@@ -6407,6 +6692,9 @@ static int spawn_runfd_container(
         log_debug("Runfd init process invoked as PID " PID_FMT, ret_pid->pid);
         *ret_mntns_fd = TAKE_FD(ul_mntns_fd);
         *ret_notify_socket = TAKE_FD(notify_socket);
+        *ret_custom_mount_present = TAKE_PTR(custom_mount_present);
+        *ret_fuse_present = fuse_present;
+        *ret_tun_present = tun_present;
         return TAKE_FD(runfd_fd);
 }
 
@@ -6631,6 +6919,10 @@ static int run_container(
         _cleanup_(pty_forward_freep) PTYForward *forward = NULL;
         _cleanup_(sd_netlink_unrefp) sd_netlink *rtnl = NULL;
         _cleanup_free_ uid_t *bind_user_uid = NULL;
+        _cleanup_free_ bool *custom_mount_present = NULL;
+        RunfdHotplugContext hotplug_ctx = { .mntns_fd = -EBADF };
+        _cleanup_(sd_device_monitor_unrefp) sd_device_monitor *device_monitor = NULL;
+        bool fuse_present = false, tun_present = false;
         size_t n_bind_user_uid = 0;
         ContainerStatus container_status = 0;
         int ifi = 0, r;
@@ -6715,6 +7007,9 @@ static int run_container(
                                 &uid_shift_lock,
                                 &mntns_fd,
                                 &notify_socket,
+                                &custom_mount_present,
+                                &fuse_present,
+                                &tun_present,
                                 pid);
                 if (active_runfd_fd < 0) {
                         /* Legacy startup needs the original mount, barrier and inner socket pair. */
@@ -6981,6 +7276,20 @@ static int run_container(
         if (r < 0)
                 return r;
 
+        if (active_runfd_fd >= 0 && mntns_fd >= 0) {
+                hotplug_ctx = (RunfdHotplugContext) {
+                        .mntns_fd = mntns_fd,
+                        .pid = pid,
+                        .runtime_bus = runtime_bus,
+                        .scope_allocated = scope_allocated,
+                        .fuse_mounted = fuse_present,
+                        .tun_mounted = tun_present,
+                };
+
+                r = setup_runfd_device_monitor(event, &hotplug_ctx, custom_mount_present, &device_monitor);
+                if (r < 0)
+                        return r;
+        }
         /* Wait that the child is completely ready now, and has mounted their own copies of procfs and so on,
          * before we take the fully visible instances away. */
         if (!barrier_sync(&barrier)) /* #5.1 */
