@@ -3301,6 +3301,102 @@ static int patch_sysctl(void) {
         return 0;
 }
 
+static int setup_notify_child(const void *directory) {
+        _cleanup_close_ int fd = -EBADF;
+        _cleanup_free_ char *j = NULL;
+        union sockaddr_union sa = {
+                .un.sun_family = AF_UNIX,
+        };
+        int r;
+
+        fd = socket(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0);
+        if (fd < 0)
+                return log_error_errno(errno, "Failed to allocate notification socket: %m");
+
+        if (directory) {
+                j = path_join(directory, NSPAWN_NOTIFY_SOCKET_PATH);
+                if (!j)
+                        return log_oom();
+        }
+
+        r = sockaddr_un_set_path(&sa.un, j ?: NSPAWN_NOTIFY_SOCKET_PATH);
+        if (r < 0)
+                return log_error_errno(r, "Failed to set AF_UNIX path to %s: %m", j ?: NSPAWN_NOTIFY_SOCKET_PATH);
+
+        (void) mkdir_parents(sa.un.sun_path, 0755);
+        (void) sockaddr_un_unlink(&sa.un);
+
+        WITH_UMASK(0577) { /* only set "w" bit, which is all that's necessary for connecting from the container */
+                r = bind(fd, &sa.sa, sockaddr_un_len(&sa.un));
+                if (r < 0)
+                        return log_error_errno(errno, "bind(" NSPAWN_NOTIFY_SOCKET_PATH ") failed: %m");
+        }
+
+        r = userns_lchown(sa.un.sun_path, /* uid= */ 0, /* gid= */ 0);
+        if (r < 0)
+                return log_error_errno(r, "Failed to chown " NSPAWN_NOTIFY_SOCKET_PATH ": %m");
+
+        r = setsockopt_int(fd, SOL_SOCKET, SO_PASSCRED, /* value= */ true);
+        if (r < 0)
+                return log_error_errno(r, "Failed to enable SO_PASSCRED: %m");
+
+        r = setsockopt_int(fd, SOL_SOCKET, SO_PASSPIDFD, /* value= */ true);
+        if (r < 0)
+                log_debug_errno(r, "Failed to enable SO_PASSPIDFD, ignoring: %m");
+
+        /* Only allow the container payload to pass file descriptors to us if we ourselves are
+         * supervised by a service manager that enabled the FD store. */
+        if (!fdstore_detected()) {
+                r = setsockopt_int(fd, SOL_SOCKET, SO_PASSRIGHTS, /* value= */ false);
+                if (r < 0)
+                        log_debug_errno(r, "Failed to turn off SO_PASSRIGHTS, ignoring: %m");
+        }
+
+        return TAKE_FD(fd);
+}
+
+static int verify_directory_os_tree(const char *root) {
+        _cleanup_free_ char *p = NULL, *shown = NULL;
+        int r;
+
+        assert(root);
+        assert(arg_directory);
+
+        if (arg_start_mode == START_BOOT) {
+                int check_os_release;
+
+                p = path_join(root, arg_pivot_root_new);
+                shown = path_join(arg_directory, arg_pivot_root_new);
+                if (!p || !shown)
+                        return log_oom();
+
+                check_os_release = getenv_bool("SYSTEMD_NSPAWN_CHECK_OS_RELEASE");
+                if (check_os_release < 0 && check_os_release != -ENXIO)
+                        return log_error_errno(check_os_release, "Failed to parse $SYSTEMD_NSPAWN_CHECK_OS_RELEASE: %m");
+
+                r = path_is_os_tree(p);
+                if (r < 0)
+                        return log_error_errno(r, "Unable to determine if %s looks like an OS root directory: %m", shown);
+                if (r == 0 && check_os_release == 0)
+                        log_debug("Directory %s is missing an os-release file, continuing anyway.", shown);
+                else if (r == 0)
+                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                               "Directory %s doesn't look like an OS root directory (os-release file is missing). Refusing.", shown);
+        } else {
+                p = path_join(root, arg_pivot_root_new, "/usr/");
+                if (!p)
+                        return log_oom();
+
+                r = access_nofollow(p, F_OK);
+                if (r == -ENOENT)
+                        return log_error_errno(r, "Directory %s doesn't look like it has an OS tree (/usr/ directory is missing). Refusing.", arg_directory);
+                if (r < 0)
+                        return log_error_errno(r, "Unable to determine if %s looks like it has an OS tree (i.e. whether /usr/ exists): %m", arg_directory);
+        }
+
+        return 0;
+}
+
 static int inner_child(
                 Barrier *barrier,
                 int fd_inner_socket,
@@ -3732,60 +3828,6 @@ static int inner_child(
         return log_error_errno(errno, "execv(%s) failed: %m", exec_target);
 }
 
-static int setup_notify_child(const void *directory) {
-        _cleanup_close_ int fd = -EBADF;
-        _cleanup_free_ char *j = NULL;
-        union sockaddr_union sa = {
-                .un.sun_family = AF_UNIX,
-        };
-        int r;
-
-        fd = socket(AF_UNIX, SOCK_DGRAM|SOCK_CLOEXEC|SOCK_NONBLOCK, 0);
-        if (fd < 0)
-                return log_error_errno(errno, "Failed to allocate notification socket: %m");
-
-        if (directory) {
-                j = path_join(directory, NSPAWN_NOTIFY_SOCKET_PATH);
-                if (!j)
-                        return log_oom();
-        }
-
-        r = sockaddr_un_set_path(&sa.un, j ?: NSPAWN_NOTIFY_SOCKET_PATH);
-        if (r < 0)
-                return log_error_errno(r, "Failed to set AF_UNIX path to %s: %m", j ?: NSPAWN_NOTIFY_SOCKET_PATH);
-
-        (void) mkdir_parents(sa.un.sun_path, 0755);
-        (void) sockaddr_un_unlink(&sa.un);
-
-        WITH_UMASK(0577) { /* only set "w" bit, which is all that's necessary for connecting from the container */
-                r = bind(fd, &sa.sa, sockaddr_un_len(&sa.un));
-                if (r < 0)
-                        return log_error_errno(errno, "bind(" NSPAWN_NOTIFY_SOCKET_PATH ") failed: %m");
-        }
-
-        r = userns_lchown(sa.un.sun_path, /* uid= */ 0, /* gid= */ 0);
-        if (r < 0)
-                return log_error_errno(r, "Failed to chown " NSPAWN_NOTIFY_SOCKET_PATH ": %m");
-
-        r = setsockopt_int(fd, SOL_SOCKET, SO_PASSCRED, /* value= */ true);
-        if (r < 0)
-                return log_error_errno(r, "Failed to enable SO_PASSCRED: %m");
-
-        r = setsockopt_int(fd, SOL_SOCKET, SO_PASSPIDFD, /* value= */ true);
-        if (r < 0)
-                log_debug_errno(r, "Failed to enable SO_PASSPIDFD, ignoring: %m");
-
-        /* Only allow the container payload to pass file descriptors to us if we ourselves are
-         * supervised by a service manager that enabled the FD store. */
-        if (!fdstore_detected()) {
-                r = setsockopt_int(fd, SOL_SOCKET, SO_PASSRIGHTS, /* value= */ false);
-                if (r < 0)
-                        log_debug_errno(r, "Failed to turn off SO_PASSRIGHTS, ignoring: %m");
-        }
-
-        return TAKE_FD(fd);
-}
-
 static int setup_unix_export_dir_outside(const char *runtime_dir, char **ret) {
         int r;
 
@@ -3908,48 +3950,6 @@ static DissectImageFlags determine_dissect_image_flags(void) {
                 (arg_console_mode == CONSOLE_INTERACTIVE && arg_ask_password ? DISSECT_IMAGE_ALLOW_INTERACTIVE_AUTH : 0) |
                 ((arg_userns_ownership == USER_NAMESPACE_OWNERSHIP_FOREIGN) ? DISSECT_IMAGE_FOREIGN_UID :
                  (arg_userns_ownership != USER_NAMESPACE_OWNERSHIP_AUTO) ? DISSECT_IMAGE_IDENTITY_UID : 0);
-}
-
-static int verify_directory_os_tree(const char *root) {
-        _cleanup_free_ char *p = NULL, *shown = NULL;
-        int r;
-
-        assert(root);
-        assert(arg_directory);
-
-        if (arg_start_mode == START_BOOT) {
-                int check_os_release;
-
-                p = path_join(root, arg_pivot_root_new);
-                shown = path_join(arg_directory, arg_pivot_root_new);
-                if (!p || !shown)
-                        return log_oom();
-
-                check_os_release = getenv_bool("SYSTEMD_NSPAWN_CHECK_OS_RELEASE");
-                if (check_os_release < 0 && check_os_release != -ENXIO)
-                        return log_error_errno(check_os_release, "Failed to parse $SYSTEMD_NSPAWN_CHECK_OS_RELEASE: %m");
-
-                r = path_is_os_tree(p);
-                if (r < 0)
-                        return log_error_errno(r, "Unable to determine if %s looks like an OS root directory: %m", shown);
-                if (r == 0 && check_os_release == 0)
-                        log_debug("Directory %s is missing an os-release file, continuing anyway.", shown);
-                else if (r == 0)
-                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
-                                               "Directory %s doesn't look like an OS root directory (os-release file is missing). Refusing.", shown);
-        } else {
-                p = path_join(root, arg_pivot_root_new, "/usr/");
-                if (!p)
-                        return log_oom();
-
-                r = access_nofollow(p, F_OK);
-                if (r == -ENOENT)
-                        return log_error_errno(r, "Directory %s doesn't look like it has an OS tree (/usr/ directory is missing). Refusing.", arg_directory);
-                if (r < 0)
-                        return log_error_errno(r, "Unable to determine if %s looks like it has an OS tree (i.e. whether /usr/ exists): %m", arg_directory);
-        }
-
-        return 0;
 }
 
 static int outer_child(
@@ -5427,107 +5427,33 @@ static int load_oci_bundle(void) {
         return merge_settings(settings, arg_oci_bundle);
 }
 
-static int run_container(
-                const char *runtime_dir,
+static int spawn_legacy_container(
                 const char *directory,
                 int mount_fd,
                 DissectedImage *dissected_image,
                 MStack *mstack,
                 int userns_fd,
+                Barrier *barrier,
+                int fd_inner_socket_pair[static 2],
                 FDSet *fds,
                 char **fdnames,
-                char veth_name[IFNAMSIZ],
-                bool *veth_created,
-                struct ExposeArgs *expose_args,
-                int *master,
-                PidRef *pid,
-                int *ret) {
+                int child_netns_fd,
+                const char *unix_export_host_dir,
+                LockFile *uid_shift_lock,
+                const uid_t *bind_user_uid,
+                size_t n_bind_user_uid,
+                int *ret_mntns_fd,
+                PidRef *pid) {
 
-        _cleanup_(release_lock_file) LockFile uid_shift_lock = LOCK_FILE_INIT;
-        _cleanup_close_ int etc_passwd_lock = -EBADF;
-        _cleanup_close_pair_ int
-                fd_inner_socket_pair[2] = EBADF_PAIR,
-                fd_outer_socket_pair[2] = EBADF_PAIR;
-
-        _cleanup_close_ int notify_socket = -EBADF, mntns_fd = -EBADF, fd_kmsg_fifo = -EBADF;
-        _cleanup_(barrier_destroy) Barrier barrier = BARRIER_NULL;
-        _cleanup_(sd_event_source_unrefp) sd_event_source *notify_event_source = NULL;
-        _cleanup_(umount_and_rmdir_and_freep) char *unix_export_host_dir = NULL;
-        _cleanup_(sd_event_unrefp) sd_event *event = NULL;
-        _cleanup_(pty_forward_freep) PTYForward *forward = NULL;
-        _cleanup_(sd_netlink_unrefp) sd_netlink *rtnl = NULL;
-        _cleanup_free_ uid_t *bind_user_uid = NULL;
-        size_t n_bind_user_uid = 0;
-        ContainerStatus container_status = 0;
-        int ifi = 0, r;
+        _cleanup_close_pair_ int fd_outer_socket_pair[2] = EBADF_PAIR;
+        _cleanup_close_ int mntns_fd = -EBADF, notify_socket = -EBADF;
+        bool in_child;
         ssize_t l;
-        sigset_t mask_chld;
-        _cleanup_close_ int child_netns_fd = -EBADF;
-
-        assert_se(sigemptyset(&mask_chld) == 0);
-        assert_se(sigaddset(&mask_chld, SIGCHLD) == 0);
-
-        assert(runtime_dir);
-        assert(directory);
-        assert(veth_name);
-        assert(veth_created);
-        assert(expose_args);
-        assert(master);
-        assert(pid);
-        assert(ret);
-
-        /* Set up the unix export host directory on the host first */
-        r = setup_unix_export_dir_outside(runtime_dir, &unix_export_host_dir);
-        if (r < 0)
-                return r;
-
-        if (arg_userns_mode == USER_NAMESPACE_PICK) {
-                /* When we shall pick the UID/GID range, let's first lock /etc/passwd, so that we can safely
-                 * check with getpwuid() if the specific user already exists. Note that /etc might be
-                 * read-only, in which case this will fail with EROFS. But that's really OK, as in that case we
-                 * can be reasonably sure that no users are going to be added. Note that getpwuid() checks are
-                 * really just an extra safety net. We kinda assume that the UID range we allocate from is
-                 * really ours. */
-
-                etc_passwd_lock = take_etc_passwd_lock(/* root= */ NULL);
-                if (etc_passwd_lock < 0 && etc_passwd_lock != -EROFS)
-                        return log_error_errno(etc_passwd_lock, "Failed to take /etc/passwd lock: %m");
-        }
-
-        r = barrier_create(&barrier);
-        if (r < 0)
-                return log_error_errno(r, "Cannot initialize IPC barrier: %m");
-
-        if (socketpair(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC, 0, fd_inner_socket_pair) < 0)
-                return log_error_errno(errno, "Failed to create inner socket pair: %m");
+        int r;
 
         if (socketpair(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC, 0, fd_outer_socket_pair) < 0)
                 return log_error_errno(errno, "Failed to create outer socket pair: %m");
 
-        /* Child can be killed before execv(), so handle SIGCHLD in order to interrupt
-         * parent's blocking calls and give it a chance to call wait() and terminate. */
-        r = sigprocmask(SIG_UNBLOCK, &mask_chld, NULL);
-        if (r < 0)
-                return log_error_errno(errno, "Failed to change the signal mask: %m");
-
-        r = sigaction(SIGCHLD, &sigaction_nop_nocldstop, NULL);
-        if (r < 0)
-                return log_error_errno(errno, "Failed to install SIGCHLD handler: %m");
-
-        if (arg_network_namespace_path) {
-                child_netns_fd = xopenat(AT_FDCWD, arg_network_namespace_path, O_RDONLY|O_NOCTTY);
-                if (child_netns_fd < 0)
-                        return log_error_errno(child_netns_fd, "Cannot open file %s: %m", arg_network_namespace_path);
-
-                r = fd_is_namespace(child_netns_fd, NAMESPACE_NET);
-                if (r < 0)
-                        return log_error_errno(r, "Failed to check %s fs type: %m", arg_network_namespace_path);
-                if (r == 0)
-                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
-                                               "Path %s doesn't refer to a network namespace, refusing.", arg_network_namespace_path);
-        }
-
-        bool in_child;
         if (arg_userns_mode != USER_NAMESPACE_MANAGED) {
                 assert(userns_fd < 0);
                 /* If we have no user namespace then we'll clone and create a new mount namespace right-away. */
@@ -5581,7 +5507,7 @@ static int run_container(
 
         if (in_child) {
                 /* The outer child only has a file system namespace. */
-                barrier_set_role(&barrier, BARRIER_CHILD);
+                barrier_set_role(barrier, BARRIER_CHILD);
 
                 fd_inner_socket_pair[0] = safe_close(fd_inner_socket_pair[0]);
                 fd_outer_socket_pair[0] = safe_close(fd_outer_socket_pair[0]);
@@ -5589,7 +5515,7 @@ static int run_container(
                 (void) reset_all_signal_handlers();
                 (void) reset_signal_mask();
 
-                r = outer_child(&barrier,
+                r = outer_child(barrier,
                                 directory,
                                 mount_fd,
                                 dissected_image,
@@ -5606,7 +5532,7 @@ static int run_container(
                 _exit(EXIT_SUCCESS);
         }
 
-        barrier_set_role(&barrier, BARRIER_PARENT);
+        barrier_set_role(barrier, BARRIER_PARENT);
 
         fdset_close(fds, /* async= */ false);
 
@@ -5630,7 +5556,7 @@ static int run_container(
                          * image, but if that's already in use, pick a new one, and report back to the child,
                          * which one we now picked. */
 
-                        r = uid_shift_pick(&arg_uid_shift, &uid_shift_lock);
+                        r = uid_shift_pick(&arg_uid_shift, uid_shift_lock);
                         if (r < 0)
                                 return log_error_errno(r, "Failed to pick suitable UID/GID range: %m");
 
@@ -5678,7 +5604,7 @@ static int run_container(
         log_debug("Init process invoked as PID "PID_FMT, pid->pid);
 
         if (arg_userns_mode != USER_NAMESPACE_NO) {
-                if (!barrier_place_and_sync(&barrier)) /* #1 */
+                if (!barrier_place_and_sync(barrier)) /* #1 */
                         return log_error_errno(SYNTHETIC_ERRNO(ESRCH), "Child died too early.");
 
                 if (arg_userns_mode != USER_NAMESPACE_MANAGED) {
@@ -5687,8 +5613,112 @@ static int run_container(
                                 return r;
                 }
 
-                (void) barrier_place(&barrier); /* #2 */
+                (void) barrier_place(barrier); /* #2 */
         }
+
+        *ret_mntns_fd = TAKE_FD(mntns_fd);
+        return TAKE_FD(notify_socket);
+}
+static int run_container(
+                const char *runtime_dir,
+                const char *directory,
+                int mount_fd,
+                DissectedImage *dissected_image,
+                MStack *mstack,
+                int userns_fd,
+                FDSet *fds,
+                char **fdnames,
+                char veth_name[IFNAMSIZ],
+                bool *veth_created,
+                struct ExposeArgs *expose_args,
+                int *master,
+                PidRef *pid,
+                int *ret) {
+
+        _cleanup_(release_lock_file) LockFile uid_shift_lock = LOCK_FILE_INIT;
+        _cleanup_close_ int etc_passwd_lock = -EBADF;
+        _cleanup_close_pair_ int fd_inner_socket_pair[2] = EBADF_PAIR;
+
+        _cleanup_close_ int notify_socket = -EBADF, mntns_fd = -EBADF, fd_kmsg_fifo = -EBADF;
+        _cleanup_(barrier_destroy) Barrier barrier = BARRIER_NULL;
+        _cleanup_(sd_event_source_unrefp) sd_event_source *notify_event_source = NULL;
+        _cleanup_(umount_and_rmdir_and_freep) char *unix_export_host_dir = NULL;
+        _cleanup_(sd_event_unrefp) sd_event *event = NULL;
+        _cleanup_(pty_forward_freep) PTYForward *forward = NULL;
+        _cleanup_(sd_netlink_unrefp) sd_netlink *rtnl = NULL;
+        _cleanup_free_ uid_t *bind_user_uid = NULL;
+        size_t n_bind_user_uid = 0;
+        ContainerStatus container_status = 0;
+        int ifi = 0, r;
+        sigset_t mask_chld;
+        _cleanup_close_ int child_netns_fd = -EBADF;
+
+        assert_se(sigemptyset(&mask_chld) == 0);
+        assert_se(sigaddset(&mask_chld, SIGCHLD) == 0);
+
+        assert(runtime_dir);
+        assert(directory);
+        assert(veth_name);
+        assert(veth_created);
+        assert(expose_args);
+        assert(master);
+        assert(pid);
+        assert(ret);
+
+        /* Set up the unix export host directory on the host first */
+        r = setup_unix_export_dir_outside(runtime_dir, &unix_export_host_dir);
+        if (r < 0)
+                return r;
+
+        if (arg_userns_mode == USER_NAMESPACE_PICK) {
+                /* When we shall pick the UID/GID range, let's first lock /etc/passwd, so that we can safely
+                 * check with getpwuid() if the specific user already exists. Note that /etc might be
+                 * read-only, in which case this will fail with EROFS. But that's really OK, as in that case we
+                 * can be reasonably sure that no users are going to be added. Note that getpwuid() checks are
+                 * really just an extra safety net. We kinda assume that the UID range we allocate from is
+                 * really ours. */
+
+                etc_passwd_lock = take_etc_passwd_lock(/* root= */ NULL);
+                if (etc_passwd_lock < 0 && etc_passwd_lock != -EROFS)
+                        return log_error_errno(etc_passwd_lock, "Failed to take /etc/passwd lock: %m");
+        }
+
+        r = barrier_create(&barrier);
+        if (r < 0)
+                return log_error_errno(r, "Cannot initialize IPC barrier: %m");
+
+        if (socketpair(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC, 0, fd_inner_socket_pair) < 0)
+                return log_error_errno(errno, "Failed to create inner socket pair: %m");
+
+        /* Child can be killed before execv(), so handle SIGCHLD in order to interrupt
+         * parent's blocking calls and give it a chance to call wait() and terminate. */
+        r = sigprocmask(SIG_UNBLOCK, &mask_chld, NULL);
+        if (r < 0)
+                return log_error_errno(errno, "Failed to change the signal mask: %m");
+
+        r = sigaction(SIGCHLD, &sigaction_nop_nocldstop, NULL);
+        if (r < 0)
+                return log_error_errno(errno, "Failed to install SIGCHLD handler: %m");
+
+        if (arg_network_namespace_path) {
+                child_netns_fd = xopenat(AT_FDCWD, arg_network_namespace_path, O_RDONLY|O_NOCTTY);
+                if (child_netns_fd < 0)
+                        return log_error_errno(child_netns_fd, "Cannot open file %s: %m", arg_network_namespace_path);
+
+                r = fd_is_namespace(child_netns_fd, NAMESPACE_NET);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to check %s fs type: %m", arg_network_namespace_path);
+                if (r == 0)
+                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                               "Path %s doesn't refer to a network namespace, refusing.", arg_network_namespace_path);
+        }
+
+        notify_socket = spawn_legacy_container(
+                        directory, mount_fd, dissected_image, mstack, userns_fd, &barrier,
+                        fd_inner_socket_pair, fds, fdnames, child_netns_fd, unix_export_host_dir,
+                        &uid_shift_lock, bind_user_uid, n_bind_user_uid, &mntns_fd, pid);
+        if (notify_socket < 0)
+                return notify_socket;
 
         if (arg_private_network) {
                 if (!arg_network_namespace_path) {
