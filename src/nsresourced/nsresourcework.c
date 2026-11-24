@@ -8,7 +8,7 @@
 #include <net/if.h>
 #include <poll.h>
 #include <sched.h>
-#include <sys/eventfd.h>
+#include <signal.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -20,6 +20,7 @@
 #include "sd-varlink.h"
 
 #include "argv-util.h"
+#include "build.h"
 #include "bus-polkit.h"
 #include "env-util.h"
 #include "errno-util.h"
@@ -865,6 +866,52 @@ static int write_userns_mappings(PidRef *pidref, const char *uidmap, const char 
         return 0;
 }
 
+/* Returns 1 after writing the mappings, or 0 if the syscall is unavailable. */
+static int try_write_userns_mappings_fd(int userns_fd, int parent_userns_fd, const char *uidmap, const char *gidmap) {
+        enum { EXIT_IDMAP_UNSUPPORTED = 200 };
+        _cleanup_(pidref_done_sigkill_wait) PidRef pidref = PIDREF_NULL;
+        siginfo_t si;
+        int r;
+
+        if (parent_userns_fd < 0) {
+                r = userns_set_idmap_string(userns_fd, uidmap, gidmap, /* setgroups_deny= */ false);
+                if (ERRNO_IS_NEG_NOT_SUPPORTED(r))
+                        return 0;
+                if (r < 0)
+                        return log_error_errno(r, "Failed to set ID mapping on user namespace: %m");
+                return 1;
+        }
+
+        r = pidref_safe_fork("(sd-userns-map)", FORK_RESET_SIGNALS|FORK_DEATHSIG_SIGKILL|FORK_LOG, &pidref);
+        if (r < 0)
+                return r;
+        if (r == 0) {
+                if (setns(parent_userns_fd, CLONE_NEWUSER) < 0) {
+                        log_error_errno(errno, "Failed to join parent user namespace: %m");
+                        _exit(EXIT_FAILURE);
+                }
+
+                r = userns_set_idmap_string(userns_fd, uidmap, gidmap, /* setgroups_deny= */ false);
+                if (ERRNO_IS_NEG_NOT_SUPPORTED(r))
+                        _exit(EXIT_IDMAP_UNSUPPORTED);
+                if (r < 0) {
+                        log_error_errno(r, "Failed to set ID mapping on user namespace: %m");
+                        _exit(EXIT_FAILURE);
+                }
+
+                _exit(EXIT_SUCCESS);
+        }
+
+        r = pidref_wait_for_terminate(&pidref, &si);
+        if (r < 0)
+                return r;
+        if (si.si_code != CLD_EXITED)
+                return -EPROTO;
+        if (si.si_status == EXIT_IDMAP_UNSUPPORTED)
+                return 0;
+        return si.si_status == EXIT_SUCCESS ? 1 : -EPROTO;
+}
+
 static int write_userns(
                 int userns_fd,
                 int parent_userns_fd,
@@ -872,8 +919,6 @@ static int write_userns(
                 bool map_foreign) {
 
         _cleanup_(pidref_done_sigkill_wait) PidRef pidref = PIDREF_NULL;
-        _cleanup_close_ int efd = -EBADF;
-        uint64_t u;
         int r;
 
         assert(userns_fd >= 0);
@@ -886,38 +931,6 @@ static int write_userns(
         assert(userns_info->size > 0);
         assert(userns_info->size <= UINT32_MAX - userns_info->start_uid);
         assert(userns_info->size <= UINT32_MAX - userns_info->start_gid);
-
-        efd = eventfd(0, EFD_CLOEXEC);
-        if (efd < 0)
-                return log_error_errno(errno, "Failed to allocate eventfd(): %m");
-
-        r = pidref_safe_fork("(sd-userns)", FORK_RESET_SIGNALS|FORK_DEATHSIG_SIGKILL|FORK_LOG, &pidref);
-        if (r < 0)
-                return r;
-        if (r == 0) {
-                /* child */
-
-                if (setns(userns_fd, CLONE_NEWUSER) < 0) {
-                        log_error_errno(errno, "Failed to join user namespace: %m");
-                        goto child_fail;
-                }
-
-                if (eventfd_write(efd, 1) < 0) {
-                        log_error_errno(errno, "Failed to ping event fd: %m");
-                        goto child_fail;
-                }
-
-                freeze();
-
-        child_fail:
-                _exit(EXIT_FAILURE);
-        }
-
-        /* Wait until child joined the user namespace */
-        if (eventfd_read(efd, &u) < 0)
-                return log_error_errno(errno, "Failed to wait for event fd: %m");
-
-        /* Now write mapping */
 
         _cleanup_(uid_range_freep) UIDRange *outside_range = NULL;
         r = uid_range_load_userns_by_fd_full(parent_userns_fd, UID_RANGE_USERNS_OUTSIDE, /* coalesce= */ false, &outside_range);
@@ -1058,10 +1071,25 @@ static int write_userns(
                         return log_oom();
         }
 
-        r = is_our_namespace(parent_userns_fd, NAMESPACE_USER);
+        int parent_is_ours = is_our_namespace(parent_userns_fd, NAMESPACE_USER);
+        if (parent_is_ours < 0)
+                return log_debug_errno(parent_is_ours, "Failed to check if parent user namespace refers to our own user namespace: %m");
+
+        if (experimental_enabled()) {
+                r = try_write_userns_mappings_fd(userns_fd, parent_is_ours > 0 ? -EBADF : parent_userns_fd, uidmap, gidmap);
+                if (r < 0)
+                        return r;
+                if (r > 0) {
+                        log_debug("Successfully configured user namespace via NS_SET_IDMAP().");
+                        return 0;
+                }
+        }
+
+        r = userns_enter_and_pin(userns_fd, &pidref);
         if (r < 0)
-                return log_debug_errno(r, "Failed to check if parent user namespace refers to our own user namespace: %m");
-        if (r > 0)
+                return log_error_errno(r, "Failed to pin user namespace: %m");
+
+        if (parent_is_ours > 0)
                 return write_userns_mappings(&pidref, uidmap, gidmap);
 
         /* The kernel is paranoid that the uid_map and gid_map files are written either from the user
