@@ -99,6 +99,12 @@ REQUIREMENTS:
         refuses OverlayFS uppers that can record transient user or group IDs on
         file systems that outlive the user namespace.
 
+        When experimental features are enabled, systemd-nspawn uses runfd()
+        to set up containers, and systemd-nspawn and systemd-nsresourced use
+        the NS_SET_IDMAP ioctl to configure user namespace ID mappings. When
+        the kernel lacks support, they fall back to classic namespace cloning
+        and /proc/<pid>/{setgroups,uid_map,gid_map}, respectively.
+
         Kernel Config Options:
           CONFIG_DEVTMPFS
           CONFIG_CGROUPS (it is OK to disable all controllers)
