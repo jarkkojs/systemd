@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
+#include <linux/nsfs.h>
 #include <stdio.h>
 #include <unistd.h>
 
 #include "alloc-util.h"
 #include "capability-util.h"
+#include "env-util.h"
 #include "errno-util.h"
 #include "fd-util.h"
 #include "format-util.h"
@@ -229,6 +231,88 @@ TEST(namespace_enter_peercred) {
         ASSERT_OK(getpeercred(fd, &ucred));
         ASSERT_EQ(ucred.uid, uid);
         ASSERT_EQ(ucred.gid, gid);
+}
+
+TEST(userns_parse_idmap) {
+        _cleanup_free_ struct userns_idmap_extent *extents = NULL;
+        size_t n = 0;
+
+        ASSERT_OK(userns_parse_idmap("0 1000 1", &extents, &n));
+        ASSERT_EQ(n, 1U);
+        ASSERT_EQ(extents[0].first, 0U);
+        ASSERT_EQ(extents[0].lower_first, 1000U);
+        ASSERT_EQ(extents[0].count, 1U);
+        ASSERT_EQ(extents[0].reserved, 0U);
+        extents = mfree(extents);
+
+        ASSERT_OK(userns_parse_idmap("\n  0   524288\t65536 \n\n 589824 589824 65536\n", &extents, &n));
+        ASSERT_EQ(n, 2U);
+        ASSERT_EQ(extents[0].first, 0U);
+        ASSERT_EQ(extents[0].lower_first, 524288U);
+        ASSERT_EQ(extents[0].count, 65536U);
+        ASSERT_EQ(extents[1].first, 589824U);
+        ASSERT_EQ(extents[1].lower_first, 589824U);
+        ASSERT_EQ(extents[1].count, 65536U);
+        extents = mfree(extents);
+
+        ASSERT_ERROR(userns_parse_idmap("", &extents, &n), EINVAL);
+        ASSERT_ERROR(userns_parse_idmap("   \n  \n", &extents, &n), EINVAL);
+        ASSERT_ERROR(userns_parse_idmap("0 1000", &extents, &n), EINVAL);
+        ASSERT_ERROR(userns_parse_idmap("0 1000 1 2", &extents, &n), EINVAL);
+        ASSERT_ERROR(userns_parse_idmap("0 1000 0", &extents, &n), EINVAL);
+        ASSERT_ERROR(userns_parse_idmap("4294967295 0 1", &extents, &n), EINVAL);
+        ASSERT_ERROR(userns_parse_idmap("0 4294967295 1", &extents, &n), EINVAL);
+        ASSERT_ERROR(userns_parse_idmap("4294967290 0 10", &extents, &n), EINVAL);
+        ASSERT_ERROR(userns_parse_idmap("-1 0 1", &extents, &n), EINVAL);
+}
+
+TEST(userns_set_idmap_and_acquire_extents) {
+        _cleanup_free_ char *saved_exp = NULL;
+        const char *e = getenv("SYSTEMD_EXPERIMENTAL");
+        if (e)
+                ASSERT_NOT_NULL(saved_exp = strdup(e));
+
+        _cleanup_close_ int devnull_fd = ASSERT_OK(xopenat(AT_FDCWD, "/dev/null", O_RDONLY));
+        ASSERT_OK_ERRNO(setenv("SYSTEMD_EXPERIMENTAL", "0", /* replace= */ 1));
+        ASSERT_ERROR(userns_set_idmap_string(devnull_fd, "0 0 1", "0 0 1", /* setgroups_deny= */ true), ENOSYS);
+        ASSERT_ERROR(userns_set_idmap_extents(
+                        devnull_fd,
+                        &(const struct userns_idmap_extent) { .first = 0, .lower_first = 0, .count = 1 }, 1,
+                        &(const struct userns_idmap_extent) { .first = 0, .lower_first = 0, .count = 1 }, 1,
+                        /* projid_extents= */ NULL,
+                        /* n_projid_extents= */ 0,
+                        /* setgroups_deny= */ true),
+                     ENOSYS);
+
+        ASSERT_OK_ERRNO(setenv("SYSTEMD_EXPERIMENTAL", "1", /* replace= */ 1));
+
+        _cleanup_close_ int empty_fd = userns_acquire_empty();
+        if (ERRNO_IS_NEG_PRIVILEGE(empty_fd) || ERRNO_IS_NEG_NOT_SUPPORTED(empty_fd)) {
+                (void) set_unset_env("SYSTEMD_EXPERIMENTAL", saved_exp, /* overwrite= */ true);
+                return (void) log_tests_skipped_errno(empty_fd, "Unable to acquire empty user namespace");
+        }
+        ASSERT_OK(empty_fd);
+
+        int r = userns_set_idmap_extents(
+                        empty_fd,
+                        &(const struct userns_idmap_extent) { .first = 0, .lower_first = getuid(), .count = 1 }, 1,
+                        &(const struct userns_idmap_extent) { .first = 0, .lower_first = getgid(), .count = 1 }, 1,
+                        /* projid_extents= */ NULL,
+                        /* n_projid_extents= */ 0,
+                        /* setgroups_deny= */ true);
+        if (r >= 0)
+                ASSERT_OK_POSITIVE(userns_has_root_mapping(empty_fd));
+        else
+                ASSERT_TRUE(ERRNO_IS_NEG_NOT_SUPPORTED(r));
+
+        _cleanup_close_ int mapped_fd = userns_acquire_extents(
+                        &(const struct userns_idmap_extent) { .first = 0, .lower_first = getuid(), .count = 1 }, 1,
+                        &(const struct userns_idmap_extent) { .first = 0, .lower_first = getgid(), .count = 1 }, 1,
+                        /* setgroups_deny= */ true);
+        ASSERT_OK(mapped_fd);
+        ASSERT_OK_POSITIVE(userns_has_root_mapping(mapped_fd));
+
+        (void) set_unset_env("SYSTEMD_EXPERIMENTAL", saved_exp, /* overwrite= */ true);
 }
 
 DEFINE_TEST_MAIN(LOG_DEBUG);
