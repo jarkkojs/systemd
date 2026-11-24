@@ -18,6 +18,7 @@ int nsresource_connect(sd_varlink **ret);
  * operations under the original identity, until the connection is closed. The 'link' parameter may be passed
  * as NULL in which case a short-lived connection is created, just to execute the requested operation. */
 
+int nsresource_allocate_userns_at_fd(sd_varlink *vl, int userns_fd, const char *name, uint64_t size, uint64_t delegate_container_ranges);
 int nsresource_allocate_userns_full(sd_varlink *vl, const char *name, uint64_t size, uint64_t delegate_container_ranges);
 static inline int nsresource_allocate_userns(sd_varlink *vl, const char *name, uint64_t size) {
         return nsresource_allocate_userns_full(vl, name, size, /* delegate_container_ranges= */ 0);

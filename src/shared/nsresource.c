@@ -78,16 +78,17 @@ int nsresource_connect(sd_varlink **ret) {
 
 static int allocate_userns(
                 sd_varlink *vl,
+                int target_userns_fd,
                 const char *name,
                 bool self,
                 uint64_t size,
                 uint64_t delegate_container_ranges,
                 bool map_foreign) {
 
-        _cleanup_close_ int userns_fd = -EBADF;
+        _cleanup_close_ int owned_userns_fd = -EBADF;
         _cleanup_free_ char *_name = NULL;
         const char *error_id;
-        int r, userns_fd_idx;
+        int r, userns_fd, userns_fd_idx;
 
         /* Allocate a new dynamic user namespace via the userdb registry logic */
 
@@ -111,9 +112,15 @@ static int allocate_userns(
                 vl = _vl;
         }
 
-        userns_fd = userns_acquire_empty();
-        if (userns_fd < 0)
-                return log_debug_errno(userns_fd, "Failed to acquire empty user namespace: %m");
+        if (target_userns_fd >= 0)
+                userns_fd = target_userns_fd;
+        else {
+                owned_userns_fd = userns_acquire_empty();
+                if (owned_userns_fd < 0)
+                        return log_debug_errno(owned_userns_fd, "Failed to acquire empty user namespace: %m");
+
+                userns_fd = owned_userns_fd;
+        }
 
         userns_fd_idx = sd_varlink_push_dup_fd(vl, userns_fd);
         if (userns_fd_idx < 0)
@@ -140,18 +147,27 @@ static int allocate_userns(
         if (error_id)
                 return log_debug_errno(sd_varlink_error_to_errno(error_id, reply), "Failed to allocate user namespace with %" PRIu64 " users: %s", size, error_id);
 
-        return TAKE_FD(userns_fd);
+        if (target_userns_fd >= 0)
+                return 0;
+
+        return TAKE_FD(owned_userns_fd);
+}
+
+int nsresource_allocate_userns_at_fd(sd_varlink *vl, int userns_fd, const char *name, uint64_t size, uint64_t delegate_container_ranges) {
+        assert(userns_fd >= 0);
+
+        return allocate_userns(vl, userns_fd, name, /* self= */ false, size, delegate_container_ranges, /* map_foreign= */ false);
 }
 
 int nsresource_allocate_userns_full(sd_varlink *vl, const char *name, uint64_t size, uint64_t delegate_container_ranges) {
-        return allocate_userns(vl, name, /* self= */ false, size, delegate_container_ranges, /* map_foreign= */ false);
+        return allocate_userns(vl, /* target_userns_fd= */ -EBADF, name, /* self= */ false, size, delegate_container_ranges, /* map_foreign= */ false);
 }
 
 int nsresource_allocate_userns_self(sd_varlink *vl, const char *name, bool map_foreign) {
         /* Allocates a user namespace that maps the caller's UID/GID to root, and optionally the foreign UID
          * range 1:1. Joining it gives the caller privileges over its own inodes and (if requested) over
          * foreign UID range owned inodes. */
-        return allocate_userns(vl, name, /* self= */ true, NSRESOURCE_UIDS_1, /* delegate_container_ranges= */ 0, map_foreign);
+        return allocate_userns(vl, /* target_userns_fd= */ -EBADF, name, /* self= */ true, NSRESOURCE_UIDS_1, /* delegate_container_ranges= */ 0, map_foreign);
 }
 
 int nsresource_register_userns(sd_varlink *vl, const char *name, int userns_fd) {
