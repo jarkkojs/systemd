@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "alloc-util.h"
+#include "build.h"
 #include "chase.h"
 #include "creds-util.h"
 #include "dissect-image.h"
@@ -25,6 +26,7 @@
 #include "mount-util.h"
 #include "mountpoint-util.h"
 #include "namespace-util.h"
+#include "runfd-util.h"
 #include "os-util.h"
 #include "path-util.h"
 #include "pidref.h"
@@ -37,6 +39,7 @@
 #include "string-util.h"
 #include "strv.h"
 #include "tmpfile-util.h"
+#include "uid-range.h"
 #include "user-util.h"
 
 int umount_recursive_full(const char *prefix, int flags, char **keep) {
@@ -1195,6 +1198,107 @@ finish:
         return r;
 }
 
+static int prepare_mount_point_in_root(
+                const PidRef *target,
+                int root_fd,
+                const char *dest,
+                mode_t source_mode) {
+
+        _cleanup_free_ char *parent_dir = NULL, *dest_fn = NULL;
+        _cleanup_close_ int dest_fd = -EBADF;
+        uid_t uid_shift = UID_INVALID;
+        gid_t gid_shift = GID_INVALID;
+        int r;
+
+        assert(pidref_is_set(target));
+        assert(root_fd >= 0);
+        assert(dest);
+
+        (void) uid_map_search_root(target->pid, UID_RANGE_USERNS_OUTSIDE, &uid_shift);
+        (void) uid_map_search_root(target->pid, GID_RANGE_USERNS_OUTSIDE, &gid_shift);
+
+        r = path_extract_directory(dest, &parent_dir);
+        if (r >= 0) {
+                r = mkdir_p_root(FORMAT_PROC_FD_PATH(root_fd), parent_dir, uid_shift, gid_shift, 0755);
+                if (r < 0 && r != -EROFS)
+                        return r;
+        } else if (!IN_SET(r, -EADDRNOTAVAIL, -EDESTADDRREQ))
+                return r;
+
+        r = chaseat(root_fd, root_fd, dest, CHASE_PARENT|CHASE_EXTRACT_FILENAME_HARDER, &dest_fn, &dest_fd);
+        if (r < 0)
+                return r;
+
+        r = make_mount_point_inode_from_mode(dest_fd, dest_fn, source_mode, 0700);
+        if (r >= 0 && (uid_is_valid(uid_shift) || gid_is_valid(gid_shift)))
+                (void) fchownat(dest_fd, dest_fn, uid_shift, gid_shift, AT_SYMLINK_NOFOLLOW);
+
+        return 0;
+}
+
+static int mount_in_namespace_mntns(
+                const PidRef *target,
+                int mntns_fd,
+                int root_fd,
+                int chased_src_fd,
+                const struct stat *st,
+                const char *dest,
+                MountInNamespaceFlags flags,
+                DissectedImage *img,
+                int new_mount_fd) {
+
+        int r;
+
+        assert(pidref_is_set(target));
+        assert(mntns_fd >= 0);
+        assert(root_fd >= 0);
+        assert(chased_src_fd >= 0);
+        assert(st);
+        assert(dest);
+
+        if (!experimental_enabled())
+                return -EOPNOTSUPP;
+
+        if (flags & MOUNT_IN_NAMESPACE_MAKE_FILE_OR_DIRECTORY) {
+                r = prepare_mount_point_in_root(target, root_fd, dest, img ? S_IFDIR : st->st_mode);
+                if (r < 0)
+                        return r;
+        }
+
+        if (img) {
+                _cleanup_close_ int userns_fd = -EBADF;
+                DissectImageFlags f = DISSECT_IMAGE_ALLOW_USERSPACE_VERITY;
+
+                if (flags & MOUNT_IN_NAMESPACE_MAKE_FILE_OR_DIRECTORY)
+                        f |= DISSECT_IMAGE_MKDIR;
+                if (flags & MOUNT_IN_NAMESPACE_READ_ONLY)
+                        f |= DISSECT_IMAGE_READ_ONLY;
+
+                userns_fd = pidref_namespace_open_by_type(target, NAMESPACE_USER);
+                if (userns_fd >= 0) {
+                        r = is_our_namespace(userns_fd, NAMESPACE_USER);
+                        if (r < 0)
+                                return r;
+                        if (r > 0)
+                                userns_fd = safe_close(userns_fd);
+                        else
+                                f |= DISSECT_IMAGE_MOUNT_IDMAPPED;
+                } else if (userns_fd != -ENOPKG)
+                        return userns_fd;
+
+                return dissected_image_mount_in_mntns(img, mntns_fd, dest, userns_fd, f);
+        }
+
+        if (new_mount_fd >= 0)
+                r = runfd_move_mount(new_mount_fd, mntns_fd, dest, /* follow_symlinks= */ false);
+        else
+                r = runfd_clone_mount(chased_src_fd, "", mntns_fd, dest, /* follow_symlinks= */ false);
+        if (IN_SET(r, -EINVAL, -ENOSYS))
+                return -EOPNOTSUPP;
+
+        return r;
+}
+
 static int mount_in_namespace(
                 const PidRef *target,
                 const char *propagate_path,
@@ -1282,13 +1386,14 @@ static int mount_in_namespace(
                                 chased_src_fd,
                                 "",
                                 OPEN_TREE_CLONE|OPEN_TREE_CLOEXEC|AT_SYMLINK_NOFOLLOW|AT_EMPTY_PATH);
-                if (new_mount_fd < 0)
+                if (new_mount_fd < 0 &&
+                    !(errno == EPERM && experimental_enabled() && !(flags & MOUNT_IN_NAMESPACE_READ_ONLY)))
                         return log_debug_errno(
                                         errno,
                                         "Failed to open mount source '%s': %m",
                                         chased_src_path);
 
-                if ((flags & MOUNT_IN_NAMESPACE_READ_ONLY) && mount_setattr(new_mount_fd, "", AT_EMPTY_PATH,
+                if (new_mount_fd >= 0 && (flags & MOUNT_IN_NAMESPACE_READ_ONLY) && mount_setattr(new_mount_fd, "", AT_EMPTY_PATH,
                                                &(struct mount_attr) {
                                                        .attr_set = MOUNT_ATTR_RDONLY,
                                                }, MOUNT_ATTR_SIZE_VER0) < 0)
@@ -1297,6 +1402,23 @@ static int mount_in_namespace(
                                                chased_src_path);
         }
 
+        r = mount_in_namespace_mntns(target, mntns_fd, root_fd, chased_src_fd, &st, dest, flags, img, new_mount_fd);
+        if (r >= 0)
+                return 0;
+        if (r != -EOPNOTSUPP)
+                return log_debug_errno(r, "Failed to mount into namespace: %m");
+        if (!img && new_mount_fd < 0)
+                return log_debug_errno(SYNTHETIC_ERRNO(EPERM), "Failed to open mount source '%s': %m", chased_src_path);
+
+        _cleanup_close_ int target_userns_fd = pidref_namespace_open_by_type(target, NAMESPACE_USER);
+        if (target_userns_fd >= 0) {
+                r = is_our_namespace(target_userns_fd, NAMESPACE_USER);
+                if (r < 0)
+                        return log_debug_errno(r, "Failed to determine if user namespaces are equal: %m");
+                if (r == 0)
+                        return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP), "Refusing to fork mount helper into foreign user namespace.");
+        } else if (target_userns_fd != -ENOPKG)
+                return log_debug_errno(target_userns_fd, "Failed to open target user namespace: %m");
         if (pipe2(errno_pipe_fd, O_CLOEXEC|O_NONBLOCK) < 0)
                 return log_debug_errno(errno, "Failed to create pipe: %m");
 
