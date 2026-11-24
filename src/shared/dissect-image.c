@@ -16,6 +16,7 @@
 #include "blkid-util.h"
 #include "blockdev-util.h"
 #include "btrfs-util.h"
+#include "build.h"
 #include "chase.h"
 #include "conf-files.h"
 #include "constants.h"
@@ -54,6 +55,7 @@
 #include "mount-util.h"
 #include "mountpoint-util.h"
 #include "namespace-util.h"
+#include "nsexec-util.h"
 #include "nsresource.h"
 #include "nulstr-util.h"
 #include "os-util.h"
@@ -3086,6 +3088,163 @@ int dissected_image_mount(
                 if (r < 0)
                         return r;
         }
+
+        return 0;
+}
+
+static int mount_point_is_available_at(int root_fd, const char *path, bool missing_ok) {
+        _cleanup_closedir_ DIR *d = NULL;
+        int r;
+
+        assert(root_fd >= 0);
+        assert(path);
+
+        r = chase_and_opendirat(root_fd, root_fd, path, /* chase_flags= */ 0, /* ret_path= */ NULL, &d);
+        if (r == -ENOENT)
+                return missing_ok;
+        if (r == -ENOTDIR)
+                return false;
+        if (r < 0)
+                return log_debug_errno(r, "Failed to chase \"%s\": %m", path);
+
+        r = dir_is_empty_at(dirfd(d), /* path= */ NULL, /* ignore_hidden_or_backup= */ false);
+        if (r < 0)
+                return log_debug_errno(r, "Failed to check directory \"%s\": %m", path);
+        return r > 0;
+}
+
+static int attach_partition_to_fsmount(DissectedImage *image, PartitionDesignator d, int root_fd, const char *directory) {
+        _cleanup_close_ int sub_fd = -EBADF;
+        int r;
+
+        assert(image);
+        assert(d >= 0 && d < _PARTITION_DESIGNATOR_MAX);
+        assert(root_fd >= 0);
+
+        DissectedPartition *m = image->partitions + d;
+        if (!m->found || m->fsmount_fd < 0 || !directory)
+                return 0;
+
+        r = chaseat(root_fd, root_fd, directory, CHASE_MKDIR_0755|CHASE_MUST_BE_DIRECTORY, /* ret_path= */ NULL, &sub_fd);
+        if (r == -EROFS)
+                r = chaseat(root_fd, root_fd, directory, CHASE_MUST_BE_DIRECTORY, /* ret_path= */ NULL, &sub_fd);
+        if (r < 0)
+                return r;
+
+        r = RET_NERRNO(move_mount(m->fsmount_fd, "", sub_fd, "", MOVE_MOUNT_F_EMPTY_PATH|MOVE_MOUNT_T_EMPTY_PATH));
+        if (r < 0)
+                return r;
+
+        m->fsmount_fd = safe_close(m->fsmount_fd);
+        return 1;
+}
+
+int dissected_image_mount_in_mntns(
+                DissectedImage *m,
+                int mntns_fd,
+                const char *where,
+                int userns_fd,
+                DissectImageFlags flags) {
+
+        _cleanup_close_ int tmpfs_root_fd = -EBADF;
+        int root_fd, r;
+
+        assert(m);
+        assert(mntns_fd >= 0);
+        assert(where);
+
+        if (!experimental_enabled())
+                return -EOPNOTSUPP;
+
+        if (FLAGS_SET(flags, DISSECT_IMAGE_FOREIGN_UID) ||
+            (flags & (DISSECT_IMAGE_MOUNT_NON_ROOT_ONLY|DISSECT_IMAGE_VALIDATE_OS|DISSECT_IMAGE_VALIDATE_OS_EXT)) != 0)
+                return -EOPNOTSUPP;
+
+        if (m->partitions[PARTITION_ROOT].found) {
+                if (m->partitions[PARTITION_ROOT].fsmount_fd < 0)
+                        return -EOPNOTSUPP;
+                root_fd = m->partitions[PARTITION_ROOT].fsmount_fd;
+        } else if (m->partitions[PARTITION_USR].found && FLAGS_SET(flags, DISSECT_IMAGE_USR_NO_ROOT)) {
+                tmpfs_root_fd = make_fsmount(LOG_DEBUG, "rootfs", "tmpfs", MS_NODEV, /* options= */ NULL, /* userns_fd= */ -EBADF);
+                if (tmpfs_root_fd < 0)
+                        return tmpfs_root_fd;
+                root_fd = tmpfs_root_fd;
+        } else
+                return -ENXIO;
+
+        r = attach_partition_to_fsmount(m, PARTITION_USR, root_fd, "/usr");
+        if (r < 0)
+                return r;
+
+        if ((flags & DISSECT_IMAGE_MOUNT_ROOT_ONLY) == 0) {
+                r = attach_partition_to_fsmount(m, PARTITION_HOME, root_fd, "/home");
+                if (r < 0)
+                        return r;
+
+                r = attach_partition_to_fsmount(m, PARTITION_SRV, root_fd, "/srv");
+                if (r < 0)
+                        return r;
+
+                r = attach_partition_to_fsmount(m, PARTITION_VAR, root_fd, "/var");
+                if (r < 0)
+                        return r;
+
+                r = attach_partition_to_fsmount(m, PARTITION_TMP, root_fd, "/var/tmp");
+                if (r < 0)
+                        return r;
+
+                int slash_boot_is_available = mount_point_is_available_at(root_fd, "/boot", /* missing_ok= */ true);
+                if (slash_boot_is_available < 0)
+                        return slash_boot_is_available;
+
+                if (slash_boot_is_available > 0) {
+                        r = attach_partition_to_fsmount(m, PARTITION_XBOOTLDR, root_fd, "/boot");
+                        if (r < 0)
+                                return r;
+                        slash_boot_is_available = !r;
+                }
+
+                if (m->partitions[PARTITION_ESP].found) {
+                        const char *esp_path = NULL;
+
+                        if (slash_boot_is_available > 0) {
+                                r = mount_point_is_available_at(root_fd, "/boot", /* missing_ok= */ false);
+                                if (r < 0)
+                                        return r;
+                                if (r > 0)
+                                        esp_path = "/boot";
+                        }
+
+                        if (!esp_path) {
+                                r = mount_point_is_available_at(root_fd, "/efi", /* missing_ok= */ true);
+                                if (r < 0)
+                                        return r;
+                                if (r > 0)
+                                        esp_path = "/efi";
+                        }
+
+                        r = attach_partition_to_fsmount(m, PARTITION_ESP, root_fd, esp_path);
+                        if (r < 0)
+                                return r;
+                }
+        }
+
+        struct mount_attr ma = {
+                .attr_set = (FLAGS_SET(flags, DISSECT_IMAGE_MOUNT_READ_ONLY) ? MOUNT_ATTR_RDONLY : 0) |
+                            (userns_fd >= 0 && FLAGS_SET(flags, DISSECT_IMAGE_MOUNT_IDMAPPED) ? MOUNT_ATTR_IDMAP : 0),
+                .userns_fd = userns_fd,
+        };
+        if (ma.attr_set != 0 && mount_setattr(root_fd, "", AT_EMPTY_PATH|AT_RECURSIVE, &ma, MOUNT_ATTR_SIZE_VER0) < 0)
+                return -errno;
+
+        r = nsexec_move_mount(root_fd, mntns_fd, where, /* follow_symlinks= */ false);
+        if (IN_SET(r, -EINVAL, -ENOSYS))
+                return -EOPNOTSUPP;
+        if (r < 0)
+                return r;
+
+        if (m->partitions[PARTITION_ROOT].found)
+                m->partitions[PARTITION_ROOT].fsmount_fd = safe_close(m->partitions[PARTITION_ROOT].fsmount_fd);
 
         return 0;
 }
